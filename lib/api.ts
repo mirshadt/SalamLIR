@@ -1243,6 +1243,23 @@ export async function reconcileCstResources() {
 }
 
 
+export type CstAppliedJobsCleanupResult = {
+  dry_run: boolean;
+  checked_jobs: number;
+  already_applied_jobs: number;
+  by_operation: Record<string, number>;
+  removed_jobs: number;
+  affected_batches: number;
+  removed_empty_batches: number;
+  samples: string[];
+  message: string;
+};
+
+export async function removeAlreadyAppliedCstJobs(dryRun: boolean) {
+  const { data } = await api.post<CstAppliedJobsCleanupResult>("/cst/jobs/remove-already-applied", null, { params: { dry_run: dryRun }, timeout: 10 * 60 * 1000 });
+  return data;
+}
+
 export async function pushPendingCstJobs(limit = 0, resourceScope: CstResourceScope = "all") {
   const params = { ...(limit > 0 ? { limit } : {}), resource_scope: resourceScope };
   const { data } = await api.post<CstPendingPushResult>("/cst/jobs/push-pending", null, { params });

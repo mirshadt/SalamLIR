@@ -29,6 +29,7 @@ import {
   Settings,
   Shield,
   CheckCircle2,
+  Trash2,
   Upload,
   Users
 } from "lucide-react";
@@ -103,6 +104,7 @@ import {
   retryCstJob,
   retryFailedCstBatch,
   pushPendingCstJobs,
+  removeAlreadyAppliedCstJobs,
   reviewCstMigrationJobs,
   startPartialReassignment,
   runCstDayMinusOneSync,
@@ -1433,6 +1435,22 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                   void cstTransactionsQuery.refetch();
                   setNotice({ title: "CST Batch Retry", detail: `${jobs.length} pending/failed job(s) retried against the real CST API.` });
                 })}
+                onRemoveAppliedCstJobs={() => run(async () => {
+                  const preview = await removeAlreadyAppliedCstJobs(true);
+                  if (!preview.already_applied_jobs) {
+                    setNotice({ title: "No Already-Applied Jobs", detail: preview.message });
+                    return;
+                  }
+                  const sample = preview.samples.slice(0, 8).join("\n");
+                  if (!window.confirm(`${preview.message}\n\n${sample}${preview.samples.length > 8 ? "\n..." : ""}\n\nRemove these jobs from their batches? CST is not called; removed jobs stay in the audit trail.`)) {
+                    return;
+                  }
+                  const result = await removeAlreadyAppliedCstJobs(false);
+                  void cstSummaryQuery.refetch();
+                  void cstJobsQuery.refetch();
+                  void cstBatchesQuery.refetch();
+                  setNotice({ title: "Already-Applied CST Jobs Removed", detail: result.message });
+                })}
                 onPushPendingCstJobs={(limit) => run(async () => {
                   const result = await pushPendingCstJobs(limit, cstResourceScope);
                   void cstSummaryQuery.refetch();
@@ -2306,6 +2324,7 @@ type CstMonitorProps = {
   onRetryCstJob: (job: CstSyncJob) => void;
   onRetryCstBatch: (batch: CstSyncBatch) => void;
   onPushPendingCstJobs: (limit: number) => void;
+  onRemoveAppliedCstJobs: () => void;
   onToggleCstEnabled: (enabled: boolean) => void;
   onToggleCstAutoExecute: (autoExecute: boolean) => void;
   onToggleCstSchedule: (scheduled: boolean) => void;
@@ -2907,7 +2926,7 @@ function ResourceSummary({
           ["ASN", resource.asn],
           ["Action Flag", resource.actionFlag],
           ["CST Sync Status", resource.cstSyncStatus],
-          ["Sync Required", resource.ripeSyncRequired ? "Yes" : "No"],
+          ["RIPE Sync Required", resource.ripeSyncRequired ? "Yes" : "No"],
           ["RIPE Status", resource.ripeSyncStatus],
           ["Transaction ID", resource.transactionId],
           ["Source Registry", resource.sourceRegistry],
@@ -6009,6 +6028,10 @@ function CstIntegrationMonitor(props: CstMonitorProps) {
               <Input className="h-8 w-24" min={0} max={pendingCount || undefined} type="number" value={pendingPushLimit} onChange={(event) => setPendingPushLimit(event.target.value)} placeholder="All" />
               <span className="text-xs text-muted-foreground">of {pendingCount}</span>
             </label>
+            <Button variant="outline" onClick={props.onRemoveAppliedCstJobs} disabled={pendingCount === 0 && !(props.cstSummary?.failed_jobs ?? 0)} title="Remove pending/failed jobs whose change CST already has">
+              <Trash2 className="h-4 w-4" />
+              Remove Already-Applied
+            </Button>
             <Button variant="secondary" onClick={() => props.onPushPendingCstJobs(pendingPushCount)} disabled={pendingCount === 0}>
               <Upload className="h-4 w-4" />
               {pendingPushLabel}

@@ -434,6 +434,14 @@ DeleteLIR is still used by a **partial reassignment** (a different CIDR inside o
 
 **Pending jobs planned under the old rule** are patched automatically when the API starts (idempotent): for every DeleteLIR that has not succeeded and belongs to a termination - an old per-release batch (UpdateLIR + DeleteLIR) or an "Assignment release" chain in a migration job - and whose record no active assignment overlaps, the DeleteLIR and the steps chained after it (re-sending the freed space as a new record) are marked NOT_REQUIRED ("termination keeps the CST record Unassigned"). The UpdateLIR to Unassigned stays queued, and the local free block is linked to the kept record and its Transaction ID. Partial reassignments and root-pool deletes are not touched. The patch is logged in the audit trail as "CST Pending Jobs Patched (termination keeps record)". Jobs marked NOT_REQUIRED are then **removed from their batches** (at API start and after each migration job): a step chained after a removed one inherits its dependency, so an "Assignment release" chain keeps only its UpdateLIR to Unassigned; a batch left with no jobs is removed; batch totals are recalculated. Every removed job (id, batch, operation, CIDR, Transaction ID, reason) is kept in the audit trail as "CST Not Required Jobs Removed From Batches". An "Assignment release" planned now contains only the UpdateLIR to Unassigned (none when CST already holds it Unassigned).
 
+**Remove Already-Applied** (CST Sync Monitor; API: `POST /cst/jobs/remove-already-applied?dry_run=true|false`) checks every PENDING, FAILED or BLOCKED job against what CST already has, shows a preview, and on confirmation removes the jobs that have nothing left to do:
+
+- UpdateLIR: the last successful SendLIR/UpdateLIR of the same Transaction ID already carries every value the job would send (update date ignored), e.g. an UpdateLIR to Unassigned of a record CST already holds as Unassigned. A job that would change anything stays queued.
+- SendLIR: CST already holds a record with exactly this CIDR, and no DeleteLIR of that record is waiting.
+- DeleteLIR: the Transaction ID is already retired.
+
+Removal works like the NOT_REQUIRED cleanup: chains keep their order, empty batches are removed, every removed job is kept in the audit trail. CST is not called.
+
 ### 11.4.1 Overlapping CST Records (Partial Reassignment)
 
 CST rejects a SendLIR whose CIDR overlaps a record it already holds ("This IP CIDR overlaps with an existing allocation"). Two cases occur:
