@@ -617,6 +617,30 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(app.restore_deleted_assignment_blocks(dry_run=False).already_restored, 1, "idempotent")
         self.assertEqual(self.calls, [], "restore never calls CST")
 
+    def test_relinked_free_block_of_unassigned_cst_record_is_in_sync(self):
+        tx, record = self.old_style_release("87.101.190.64/27", 32)
+        with app.connect() as connection:
+            jobs = app.create_cst_sync_jobs(connection, [(record, "UPDATE")], app.CST_RELEASE_WORKFLOW, queue_only=True)
+            app.process_cst_batch_pending_jobs(connection, jobs[0].batch_id)
+            self.assertEqual(app.cst_recorded_assignment_status(connection, tx), 1)
+            connection.execute("UPDATE cst_transaction_ledger SET resource_uuid = 'gone' WHERE transaction_id = ?", (tx,))
+            connection.execute("DELETE FROM ip_resources WHERE cidr = ? AND source_entity_type = ?", ("87.101.190.64/27", app.BULK_UNASSIGNED_FRAGMENT_SOURCE))
+            free = app.cst_resource_from_network(ip_network("87.101.190.64/27"), app.stable_uuid("pending-free", "64"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "old", "free").model_copy(update={"root_pool_uuid": self.root.resource_uuid, "cst_sync_status": "PENDING"})
+            app.upsert_resource_record(connection, free)
+            app.materialize_bulk_unassigned_fragments(connection)
+            block = app.find_resource_by_cidr(connection, "87.101.190.64/27")
+        self.assertEqual((block.resource_uuid, block.transaction_id, block.cst_sync_status), (free.resource_uuid, tx, "SUCCESS"))
+        self.calls.clear()
+        with app.connect() as connection:
+            self.assertFalse(app.cst_resource_needs_send(connection, block))
+
+    def test_held_block_still_assigned_in_cst_stays_pending(self):
+        tx = self.old_release_with_report_row("87.101.190.64/27", 32)
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            connection.execute("UPDATE ip_resources SET cst_sync_status = 'PENDING' WHERE transaction_id = ?", (tx,))
+            self.assertEqual(app.reconcile_cst_held_block_status(connection), 0, "CST still shows it assigned")
+
     def test_restore_skips_retired_and_reused_records(self):
         retired = self.individual_assignment("87.101.190.64/27", 32, "Gone Customer")
         with app.connect() as connection:

@@ -3416,6 +3416,33 @@ def adopt_cst_held_free_block(connection: sqlite3.Connection, network: IPv4Netwo
     return block
 
 
+def reconcile_cst_held_block_status(connection: sqlite3.Connection) -> int:
+    """Free blocks linked to a CST record that CST already holds as Unassigned are in sync.
+
+    Linking an existing free block to a kept CST record (same CIDR, same Transaction ID) used to
+    leave its CST status at PENDING although nothing has to be sent. A block whose CST record still
+    shows it assigned stays PENDING: its UpdateLIR to Unassigned is still to be pushed.
+    """
+    fixed = 0
+    for _start, _end, row in cst_active_ledger_intervals(connection):
+        local = connection.execute(
+            "SELECT * FROM ip_resources WHERE resource_uuid = ? AND source_entity_type = ? AND cidr = ?",
+            (str(row["resource_uuid"]), BULK_UNASSIGNED_FRAGMENT_SOURCE, str(row["cidr"])),
+        ).fetchone()
+        if local is None or str(local["cst_sync_status"] or "").upper() in {"SUCCESS", "RUNNING"}:
+            continue
+        if cst_recorded_assignment_status(connection, str(row["transaction_id"])) != 1:
+            continue
+        connection.execute(
+            "UPDATE ip_resources SET cst_sync_status = 'SUCCESS', transaction_id = ?, action_flag = 'S', updated_at = ? WHERE resource_uuid = ?",
+            (str(row["transaction_id"]), now_iso(), str(local["resource_uuid"])),
+        )
+        fixed += 1
+    if fixed:
+        record_audit(connection, "CST Held Free Blocks Marked In Sync", "bulk_migration_inventory", "cst-held-free-blocks", "", json.dumps({"blocks": fixed}))
+    return fixed
+
+
 def materialize_bulk_unassigned_fragments(connection: sqlite3.Connection) -> tuple[int, int]:
     roots = top_level_public_pool_resources(connection)
     active_assignment_networks = active_public_assignment_networks_all(connection)
@@ -3505,6 +3532,7 @@ def materialize_bulk_unassigned_fragments(connection: sqlite3.Connection) -> tup
             "",
             json.dumps({"materialized": materialized, "deletedStale": deleted}),
         )
+    reconcile_cst_held_block_status(connection)
     return materialized, deleted
 
 def parse_iso_datetime(value: str) -> datetime | None:
@@ -5336,6 +5364,7 @@ def init_db() -> None:
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
+        reconcile_cst_held_block_status(connection)
 
 
 class DeletedAssignmentRecord(BaseModel):
