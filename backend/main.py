@@ -5665,6 +5665,122 @@ def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: 
     return result
 
 
+CST_APPLIED_COMPARE_IGNORED_KEYS = frozenset({"transactionId", "updateDate"})
+
+
+def cst_payload_record_from_json(payload_json: str) -> dict:
+    try:
+        return cst_payload_record(json.loads(payload_json or "{}"))
+    except (TypeError, ValueError):
+        return {}
+
+
+def cst_values_equal(left: object, right: object) -> bool:
+    if isinstance(left, dict) or isinstance(right, dict):
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return False
+        return all(cst_values_equal(left.get(key), right.get(key)) for key in set(left) | set(right))
+    return str(left if left is not None else "").strip().casefold() == str(right if right is not None else "").strip().casefold()
+
+
+def cst_job_already_applied(connection: sqlite3.Connection, job: sqlite3.Row) -> str:
+    """Why a not-yet-successful CST job has nothing left to do in CST ('' when it is still needed).
+
+    UPDATE: CST's last successful SendLIR/UpdateLIR of the same Transaction ID already carries every
+      value the job would send (update date ignored), e.g. an UpdateLIR to Unassigned of a record CST
+      already holds as Unassigned.
+    SEND: CST already holds a record with this exact CIDR (the same Transaction ID, or another one
+      that is not being deleted in the same plan).
+    DELETE: the Transaction ID is already retired (deleted in CST).
+    """
+    operation = str(job["operation"])
+    transaction_id = str(job["transaction_id"])
+    ledger = connection.execute("SELECT * FROM cst_transaction_ledger WHERE transaction_id = ?", (transaction_id,)).fetchone()
+    if operation == "DELETE":
+        return "Already deleted in CST (Transaction ID retired)" if ledger is not None and str(ledger["retired_at"] or "") else ""
+    if operation == "UPDATE":
+        if ledger is not None and str(ledger["retired_at"] or ""):
+            return ""
+        last = connection.execute(
+            "SELECT payload_json FROM cst_sync_jobs WHERE transaction_id = ? AND operation IN ('SEND', 'UPDATE') AND status = 'SUCCESS' ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+            (transaction_id,),
+        ).fetchone()
+        if last is None:
+            return ""
+        wanted = cst_payload_record_from_json(str(job["payload_json"] or ""))
+        held = cst_payload_record_from_json(str(last["payload_json"] or ""))
+        keys = [key for key in wanted if key not in CST_APPLIED_COMPARE_IGNORED_KEYS]
+        if not keys or not held:
+            return ""
+        if all(cst_values_equal(wanted[key], held.get(key)) for key in keys):
+            return "Already applied in CST: the last successful update of this Transaction ID has the same values"
+        return ""
+    if operation == "SEND":
+        try:
+            network = normalize_network(str(job["cidr"]))
+        except HTTPException:
+            return ""
+        for _start, _end, row in cst_active_ledger_intervals(connection):
+            if normalize_network(str(row["cidr"])) != network:
+                continue
+            being_deleted = connection.execute(
+                "SELECT 1 FROM cst_sync_jobs WHERE transaction_id = ? AND operation = 'DELETE' AND status IN ('PENDING', 'FAILED', 'BLOCKED', 'RUNNING')",
+                (str(row["transaction_id"]),),
+            ).fetchone()
+            if being_deleted is None:
+                return f"Already in CST: {network} is held with Transaction ID {row['transaction_id']}"
+        return ""
+    return ""
+
+
+class CstAppliedJobsCleanupResult(BaseModel):
+    dry_run: bool
+    checked_jobs: int = 0
+    already_applied_jobs: int = 0
+    by_operation: dict[str, int] = Field(default_factory=dict)
+    removed_jobs: int = 0
+    affected_batches: int = 0
+    removed_empty_batches: int = 0
+    samples: list[str] = Field(default_factory=list)
+    message: str = ""
+
+
+def remove_already_applied_cst_jobs(connection: sqlite3.Connection, dry_run: bool = True) -> CstAppliedJobsCleanupResult:
+    """Pending/failed/blocked CST jobs whose change CST already has are removed from their batches."""
+    jobs = connection.execute(
+        "SELECT * FROM cst_sync_jobs WHERE status IN ('PENDING', 'FAILED', 'BLOCKED') ORDER BY batch_id, sequence_no"
+    ).fetchall()
+    result = CstAppliedJobsCleanupResult(dry_run=dry_run, checked_jobs=len(jobs))
+    applied: list[tuple[sqlite3.Row, str]] = []
+    for job in jobs:
+        reason = cst_job_already_applied(connection, job)
+        if reason:
+            applied.append((job, reason))
+            result.by_operation[str(job["operation"])] = result.by_operation.get(str(job["operation"]), 0) + 1
+    result.already_applied_jobs = len(applied)
+    result.samples = [f"{job['operation']} {job['cidr']} ({job['transaction_id']}, batch {job['batch_id']}): {reason}" for job, reason in applied[:20]]
+    if not dry_run and applied:
+        timestamp = now_iso()
+        for job, reason in applied:
+            connection.execute("UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE id = ?", (reason, timestamp, str(job["id"])))
+        removed = remove_not_required_cst_jobs(connection)
+        result.removed_jobs = removed["jobs"]
+        result.affected_batches = removed["batches"]
+        result.removed_empty_batches = removed["emptyBatches"]
+    counts = ", ".join(f"{count} {operation}" for operation, count in sorted(result.by_operation.items())) or "none"
+    result.message = (
+        f"{result.already_applied_jobs} of {result.checked_jobs} pending/failed job(s) are already applied in CST ({counts})."
+        + ("" if dry_run else f" Removed {result.removed_jobs} job(s) from {result.affected_batches} batch(es); {result.removed_empty_batches} empty batch(es) removed.")
+    )
+    return result
+
+
+@app.post("/cst/jobs/remove-already-applied", response_model=CstAppliedJobsCleanupResult)
+def remove_already_applied_cst_jobs_endpoint(dry_run: bool = True) -> CstAppliedJobsCleanupResult:
+    with connect() as connection:
+        return remove_already_applied_cst_jobs(connection, dry_run)
+
+
 def list_pools_from_db() -> list[Pool]:
     with connect() as connection:
         rows = connection.execute("SELECT * FROM pools ORDER BY created_at DESC").fetchall()

@@ -707,6 +707,23 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(batch["total_jobs"], 2)
         self.assertTrue(self.batch_jobs(jobs[0].batch_id)[0].depends_on_job_id.startswith(app.CST_CHAIN_HEAD_PREFIX), "UpdateLIR stays the chain head")
 
+    def test_already_applied_pending_jobs_are_removed(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)  # CST holds it as Unassigned
+            unassign = app.cst_unassigned_update_resource(held)
+            repeat = app.create_cst_sync_jobs(connection, [(unassign, "UPDATE"), (held, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True)
+            assign = held.model_copy(update={"assignment_status_id": 2, "organization_name": "New Owner"})
+            changed = app.create_cst_sync_jobs(connection, [(assign, "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)
+            preview = app.remove_already_applied_cst_jobs(connection, dry_run=True)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM cst_sync_jobs WHERE batch_id = ?", (repeat[0].batch_id,)).fetchone()[0], 2, "preview changes nothing")
+            result = app.remove_already_applied_cst_jobs(connection, dry_run=False)
+            gone = connection.execute("SELECT 1 FROM cst_sync_batches WHERE id = ?", (repeat[0].batch_id,)).fetchone()
+        self.assertEqual(preview.by_operation, {"SEND": 1, "UPDATE": 1}, preview.message)
+        self.assertEqual((result.removed_jobs, result.removed_empty_batches), (2, 1))
+        self.assertIsNone(gone)
+        self.assertEqual(self.statuses(changed[0].batch_id), [("UPDATE", "PENDING")], "a real change stays queued")
+        self.assertEqual(self.calls, [], "CST is not called")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
