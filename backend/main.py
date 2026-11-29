@@ -5364,6 +5364,7 @@ def init_db() -> None:
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
+        remove_not_required_cst_jobs(connection)
         reconcile_cst_held_block_status(connection)
 
 
@@ -5620,6 +5621,48 @@ def patch_pending_jobs_for_termination_policy(connection: sqlite3.Connection) ->
     if patched["deletes"]:
         record_audit(connection, "CST Pending Jobs Patched (termination keeps record)", "cst_batch", ",".join(sorted(batches)), "", json.dumps(patched))
     return patched
+
+
+def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: str = "") -> dict[str, int]:
+    """Take NOT_REQUIRED jobs out of their batches; they are never sent to CST.
+
+    E.g. the DeleteLIR and the free-space SendLIR of an old release chain (termination is UpdateLIR to
+    Unassigned only). A job chained after a removed one inherits its dependency, so the chain order
+    is kept. A batch left with no jobs is removed. Each removed job is kept in the audit trail.
+    """
+    rows = connection.execute("SELECT * FROM cst_sync_jobs WHERE status = 'NOT_REQUIRED' AND batch_id != ? ORDER BY batch_id, sequence_no", (keep_batch_id,)).fetchall()
+    if not rows:
+        return {"jobs": 0, "batches": 0, "emptyBatches": 0}
+    batches: set[str] = set()
+    for row in rows:
+        connection.execute(
+            "UPDATE cst_sync_jobs SET depends_on_job_id = ? WHERE depends_on_job_id = ?",
+            (str(row["depends_on_job_id"] or ""), str(row["id"])),
+        )
+        connection.execute("DELETE FROM cst_sync_jobs WHERE id = ?", (str(row["id"]),))
+        batches.add(str(row["batch_id"]))
+    empty = 0
+    for batch_id in batches:
+        remaining = [cst_job_from_row(row) for row in connection.execute("SELECT * FROM cst_sync_jobs WHERE batch_id = ?", (batch_id,)).fetchall()]
+        if not remaining:
+            connection.execute("DELETE FROM cst_sync_batches WHERE id = ?", (batch_id,))
+            empty += 1
+            continue
+        connection.execute("UPDATE cst_sync_batches SET total_jobs = ? WHERE id = ?", (len(remaining), batch_id))
+        finalize_cst_sync_batch(connection, batch_id, remaining)
+    result = {"jobs": len(rows), "batches": len(batches), "emptyBatches": empty}
+    record_audit(
+        connection,
+        "CST Not Required Jobs Removed From Batches",
+        "cst_batch",
+        ",".join(sorted(batches))[:2000],
+        json.dumps([
+            {key: row[key] for key in ("id", "batch_id", "operation", "cidr", "transaction_id", "sequence_no", "depends_on_job_id", "last_error")}
+            for row in rows
+        ]),
+        json.dumps(result),
+    )
+    return result
 
 
 def list_pools_from_db() -> list[Pool]:
@@ -8392,6 +8435,10 @@ def cst_composite_from_group(connection: sqlite3.Connection, rows: list[sqlite3.
     released = all(
         connection.execute("SELECT 1 FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone() is None for row in rows
     ) and all(member.source_entity_type == BULK_UNASSIGNED_FRAGMENT_SOURCE for member in members)
+    if released and item.status != "BLOCKED":
+        # Termination keeps the CST record: UpdateLIR to Unassigned only, no DeleteLIR, no re-send of the space.
+        operations = [(resource, operation) for resource, operation in operations if operation == "UPDATE" and resource.resource_uuid not in {member.resource_uuid for member in members}]
+        item.operations = [f"UpdateLIR {resource.cidr} to Unassigned (Transaction ID {resource.transaction_id})" for resource, _operation in operations]
     return CstComposite(CST_COMPOSITE_RELEASE if released else CST_COMPOSITE_PARTIAL, rows, members, item, operations)
 
 
@@ -8523,6 +8570,7 @@ def cst_send_resources(
             ]
         cst_supersede_release_jobs(connection, included, outcome.plain_batch_id)
         cst_supersede_release_jobs_for_transactions(connection, {job.transaction_id for job in jobs if job.operation == "UPDATE"}, outcome.plain_batch_id)
+        remove_not_required_cst_jobs(connection, keep_batch_id=outcome.plain_batch_id)  # the replaced steps of older batches
     return outcome
 
 

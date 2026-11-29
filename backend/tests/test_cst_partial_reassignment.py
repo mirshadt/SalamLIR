@@ -494,12 +494,15 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(row.operation, "UPDATE")
         created = self.create_from_review([row.review_id])
         with app.connect() as connection:
-            old_jobs = connection.execute("SELECT operation, status, last_error FROM cst_sync_jobs WHERE batch_id = ?", (old[0].batch_id,)).fetchall()
+            old_jobs = connection.execute("SELECT * FROM cst_sync_jobs WHERE batch_id = ?", (old[0].batch_id,)).fetchall()
             old_batch = connection.execute("SELECT status FROM cst_sync_batches WHERE id = ?", (old[0].batch_id,)).fetchone()
+            audit = connection.execute("SELECT old_value FROM audit_events WHERE action = 'CST Not Required Jobs Removed From Batches' ORDER BY timestamp DESC").fetchone()
             app.process_cst_batch_pending_jobs(connection, created.batch_id)
-        self.assertEqual({job["status"] for job in old_jobs}, {"NOT_REQUIRED"})
-        self.assertIn("no DeleteLIR", old_jobs[0]["last_error"])
-        self.assertEqual(old_batch["status"], "SUCCESS")
+        self.assertEqual(old_jobs, [], "replaced steps are removed from the old batch")
+        self.assertIsNone(old_batch, "a batch left empty is removed")
+        removed = json.loads(audit["old_value"])
+        self.assertEqual({job["operation"] for job in removed}, {"UPDATE", "DELETE"})
+        self.assertIn("no DeleteLIR", removed[0]["last_error"])
         self.assertNotIn("DELETE", [op for op, cidr, *_ in self.calls if cidr == "87.101.190.64/27"])
 
     def test_auto_execute_release_still_runs_immediately(self):
@@ -687,6 +690,22 @@ class CstPartialReassignmentTest(unittest.TestCase):
         with app.connect() as connection:
             linked = connection.execute("SELECT resource_uuid FROM cst_transaction_ledger WHERE transaction_id = ?", (tx,)).fetchone()["resource_uuid"]
         self.assertEqual(linked, free_block.resource_uuid, "the existing free block now represents the kept record")
+
+    def test_not_required_steps_are_removed_and_chain_keeps_order(self):
+        tx, record = self.old_style_release("87.101.190.64/27", 32)
+        free_block = app.cst_resource_from_network(ip_network("87.101.190.64/27"), app.stable_uuid("old-free", "64"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "old", "free").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+        other = app.cst_resource_from_network(ip_network("87.101.190.128/27"), app.stable_uuid("other", "128"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "old", "free").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+        with app.connect() as connection:
+            app.upsert_resource_record(connection, free_block)
+            app.upsert_resource_record(connection, other)
+            jobs = app.create_cst_sync_jobs(connection, [(record, "UPDATE"), (record, "DELETE"), (free_block, "SEND"), (other, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True, chains=["release-1"] * 3 + [""])
+            app.patch_pending_jobs_for_termination_policy(connection)
+            result = app.remove_not_required_cst_jobs(connection)
+            batch = connection.execute("SELECT * FROM cst_sync_batches WHERE id = ?", (jobs[0].batch_id,)).fetchone()
+        self.assertEqual((result["jobs"], result["emptyBatches"]), (2, 0))
+        self.assertEqual(self.statuses(jobs[0].batch_id), [("UPDATE", "PENDING"), ("SEND", "PENDING")])
+        self.assertEqual(batch["total_jobs"], 2)
+        self.assertTrue(self.batch_jobs(jobs[0].batch_id)[0].depends_on_job_id.startswith(app.CST_CHAIN_HEAD_PREFIX), "UpdateLIR stays the chain head")
 
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
