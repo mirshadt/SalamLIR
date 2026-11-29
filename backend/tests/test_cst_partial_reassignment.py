@@ -637,6 +637,19 @@ class CstPartialReassignmentTest(unittest.TestCase):
         with app.connect() as connection:
             self.assertFalse(app.cst_resource_needs_send(connection, block))
 
+    def test_unassigned_block_pending_without_link_is_marked_in_sync(self):
+        with app.connect() as connection:
+            block = app.find_resource_by_cidr(connection, CONTAINER)
+            connection.execute("UPDATE ip_resources SET cst_sync_status = 'PENDING', action_flag = 'U', transaction_id = '' WHERE resource_uuid = ?", (block.resource_uuid,))
+            connection.execute("UPDATE cst_transaction_ledger SET resource_uuid = 'other-local-id' WHERE transaction_id = ?", (self.container_tx,))
+            self.assertEqual(app.reconcile_cst_held_block_status(connection), 1)
+            self.assertEqual(app.reconcile_cst_held_block_status(connection), 0, "idempotent")
+            block = app.find_resource_by_cidr(connection, CONTAINER)
+            linked = self.ledger(self.container_tx)["resource_uuid"]
+        self.assertEqual((block.cst_sync_status, block.transaction_id, block.action_flag), ("SUCCESS", self.container_tx, "S"))
+        self.assertEqual(linked, block.resource_uuid)
+        self.assertEqual(self.calls, [])
+
     def test_held_block_still_assigned_in_cst_stays_pending(self):
         tx = self.old_release_with_report_row("87.101.190.64/27", 32)
         with app.connect() as connection:

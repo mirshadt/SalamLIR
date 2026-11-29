@@ -2926,7 +2926,7 @@ function ResourceSummary({
           ["ASN", resource.asn],
           ["Action Flag", resource.actionFlag],
           ["CST Sync Status", resource.cstSyncStatus],
-          ["Sync Required", resource.ripeSyncRequired ? "Yes" : "No"],
+          ["RIPE Sync Required", resource.ripeSyncRequired ? "Yes" : "No"],
           ["RIPE Status", resource.ripeSyncStatus],
           ["Transaction ID", resource.transactionId],
           ["Source Registry", resource.sourceRegistry],

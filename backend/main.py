@@ -3417,25 +3417,50 @@ def adopt_cst_held_free_block(connection: sqlite3.Connection, network: IPv4Netwo
 
 
 def reconcile_cst_held_block_status(connection: sqlite3.Connection) -> int:
-    """Free blocks linked to a CST record that CST already holds as Unassigned are in sync.
+    """Unassigned local blocks that CST holds as Unassigned with the same CIDR are CST in sync.
 
-    Linking an existing free block to a kept CST record (same CIDR, same Transaction ID) used to
-    leave its CST status at PENDING although nothing has to be sent. A block whose CST record still
-    shows it assigned stays PENDING: its UpdateLIR to Unassigned is still to be pushed.
+    The block's status could stay PENDING although nothing has to be sent: it was linked to a kept
+    CST record (same CIDR, same Transaction ID), its release needed no UpdateLIR because CST already
+    held the record as Unassigned, the UpdateLIR ran under another local id, or the job was removed as
+    already applied. The CST record is found through the ledger link, the block's Transaction ID, or
+    the CIDR; CST's status comes from the last successful SendLIR/UpdateLIR of that record. A block
+    whose record CST still holds as assigned stays PENDING (its UpdateLIR to Unassigned is due).
     """
-    fixed = 0
+    active_by_cidr: dict[str, list[sqlite3.Row]] = defaultdict(list)
     for _start, _end, row in cst_active_ledger_intervals(connection):
-        local = connection.execute(
-            "SELECT * FROM ip_resources WHERE resource_uuid = ? AND source_entity_type = ? AND cidr = ?",
-            (str(row["resource_uuid"]), BULK_UNASSIGNED_FRAGMENT_SOURCE, str(row["cidr"])),
-        ).fetchone()
-        if local is None or str(local["cst_sync_status"] or "").upper() in {"SUCCESS", "RUNNING"}:
+        active_by_cidr[str(normalize_network(str(row["cidr"])))].append(row)
+    if not active_by_cidr:
+        return 0
+    blocks = connection.execute(
+        """
+        SELECT * FROM ip_resources
+        WHERE source_entity_type = ? AND ip_type = 'PUBLIC'
+          AND UPPER(COALESCE(cst_sync_status, '')) NOT IN ('SUCCESS', 'RUNNING', 'NOT_REQUIRED')
+        """,
+        (BULK_UNASSIGNED_FRAGMENT_SOURCE,),
+    ).fetchall()
+    fixed = 0
+    for block in blocks:
+        try:
+            cidr = str(normalize_network(str(block["cidr"])))
+        except HTTPException:
             continue
-        if cst_recorded_assignment_status(connection, str(row["transaction_id"])) != 1:
+        candidates = active_by_cidr.get(cidr, [])
+        row = (
+            next((item for item in candidates if str(item["resource_uuid"]) == str(block["resource_uuid"])), None)
+            or next((item for item in candidates if str(item["transaction_id"]) == str(block["transaction_id"] or "")), None)
+            or (candidates[0] if len(candidates) == 1 else None)
+        )
+        if row is None or cst_recorded_assignment_status(connection, str(row["transaction_id"])) != 1:
             continue
+        linked = connection.execute("SELECT cidr FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone()
+        if str(row["resource_uuid"]) != str(block["resource_uuid"]):
+            if linked is not None and str(linked["cidr"]) == str(block["cidr"]):
+                continue  # another local subnet with this CIDR already mirrors the record
+            connection.execute("UPDATE cst_transaction_ledger SET resource_uuid = ? WHERE transaction_id = ?", (str(block["resource_uuid"]), str(row["transaction_id"])))
         connection.execute(
             "UPDATE ip_resources SET cst_sync_status = 'SUCCESS', transaction_id = ?, action_flag = 'S', updated_at = ? WHERE resource_uuid = ?",
-            (str(row["transaction_id"]), now_iso(), str(local["resource_uuid"])),
+            (str(row["transaction_id"]), now_iso(), str(block["resource_uuid"])),
         )
         fixed += 1
     if fixed:
@@ -5764,6 +5789,7 @@ def remove_already_applied_cst_jobs(connection: sqlite3.Connection, dry_run: boo
         for job, reason in applied:
             connection.execute("UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE id = ?", (reason, timestamp, str(job["id"])))
         removed = remove_not_required_cst_jobs(connection)
+        reconcile_cst_held_block_status(connection)
         result.removed_jobs = removed["jobs"]
         result.affected_batches = removed["batches"]
         result.removed_empty_batches = removed["emptyBatches"]
