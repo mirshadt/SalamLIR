@@ -747,6 +747,135 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(payload["data"][0]["assignmentDate"], "soon")
         self.assertIn("assignmentDate 'soon' is not a valid date (use YYYY-MM-DD)", app.cst_data_quality_issues(bad, "SEND", payload), "stopped before CST is called")
 
+    def test_removing_consecutive_steps_keeps_chain_order(self):
+        tx, record = self.old_style_release("87.101.190.64/27", 32)
+        a = app.cst_resource_from_network(ip_network("87.101.190.64/28"), app.stable_uuid("a", "64"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "a", "a").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+        b = app.cst_resource_from_network(ip_network("87.101.190.80/28"), app.stable_uuid("b", "80"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "b", "b").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+        with app.connect() as connection:
+            app.upsert_resource_record(connection, a)
+            app.upsert_resource_record(connection, b)
+            jobs = app.create_cst_sync_jobs(connection, [(record, "UPDATE"), (record, "DELETE"), (a, "SEND"), (b, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True, chains=["c"] * 4)
+            for job in jobs[:2]:
+                connection.execute("UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ? WHERE id = ?", (app.CST_TERMINATION_NOT_REQUIRED_NOTE, job.id))
+            app.remove_not_required_cst_jobs(connection)
+            left = {row["id"]: row["depends_on_job_id"] for row in connection.execute("SELECT id, depends_on_job_id FROM cst_sync_jobs WHERE batch_id = ?", (jobs[0].batch_id,))}
+        self.assertTrue(left[jobs[2].id].startswith(app.CST_CHAIN_HEAD_PREFIX), "first remaining step becomes the chain head")
+        self.assertEqual(left[jobs[3].id], jobs[2].id, "next step still waits for it")
+
+    def test_other_not_required_history_is_kept(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+            jobs = app.create_cst_sync_jobs(connection, [(held, "SEND")], "TEST_SEND", queue_only=True)
+            connection.execute("UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = '' WHERE id = ?", (jobs[0].id,))
+            self.assertEqual(app.remove_not_required_cst_jobs(connection)["jobs"], 0)
+
+    def test_send_with_new_content_is_not_already_applied(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)  # CST holds it as Unassigned
+            new_owner = held.model_copy(update={"assignment_status_id": 2, "service_description": "New core link"})
+            jobs = app.create_cst_sync_jobs(connection, [(new_owner, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True)
+            self.assertEqual(app.cst_job_already_applied(connection, connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (jobs[0].id,)).fetchone()), "")
+
+    def test_record_created_after_deletion_is_not_attributed(self):
+        tx = self.old_release_with_report_row("87.101.190.64/27", 32)
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_transaction_ledger SET first_used_at = '2999-01-01T00:00:00+00:00' WHERE transaction_id = ?", (tx,))
+        row = next(row for row in self.deleted() if row.cidr == "87.101.190.64/27")
+        self.assertEqual((row.local_state, row.cst_transaction_id), (app.DELETED_STATE_NEWER_RECORD, ""))
+        app.restore_deleted_assignment_blocks(dry_run=False)
+        with app.connect() as connection:
+            stored = connection.execute("SELECT cst_transaction_id FROM deleted_assignments WHERE cidr = ?", ("87.101.190.64/27",)).fetchone()[0]
+        self.assertEqual(stored, "", "never written into the audit table")
+
+    def test_reconcile_waits_for_queued_delete(self):
+        with app.connect() as connection:
+            block = app.find_resource_by_cidr(connection, CONTAINER)
+            connection.execute("UPDATE ip_resources SET cst_sync_status = 'PENDING' WHERE resource_uuid = ?", (block.resource_uuid,))
+            app.create_cst_sync_jobs(connection, [(block, "DELETE")], "MANUAL_LIR_MIGRATION", queue_only=True)
+            self.assertEqual(app.reconcile_cst_held_block_status(connection), 0)
+
+    def released_overlapping_records(self, outer: str) -> list:
+        """CST holds `outer` and CONTAINER (inside it) as Unassigned, both released locally."""
+        outer_tx = self.cst_record(outer)
+        self.load_assignment("87.101.190.0/29", 8, "Other Customer")
+        with app.connect() as connection:
+            for tx in (outer_tx, self.container_tx):
+                uuid = self.ledger(tx)["resource_uuid"]
+                connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (uuid,))
+                connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (uuid,))
+            app.materialize_bulk_unassigned_fragments(connection)
+            groups, _plain = app.cst_overlap_groups(connection, app.cst_partial_reassignment_candidates(connection))
+            return [app.cst_composite_from_group(connection, rows, members) for rows, members in groups]
+
+    def test_released_space_already_unassigned_in_cst_is_in_sync(self):
+        outer_tx = self.cst_record("87.101.190.64/26")  # CST: .64/26 and .112/28 (inside it), both Unassigned
+        with app.connect() as connection:
+            rows = []
+            for tx in (outer_tx, self.container_tx):
+                rows.append(connection.execute("SELECT * FROM cst_transaction_ledger WHERE transaction_id = ?", (tx,)).fetchone())
+                uuid = rows[-1]["resource_uuid"]
+                connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (uuid,))
+                connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (uuid,))
+            members = [
+                app.cst_resource_from_network(ip_network(cidr), app.stable_uuid("free", cidr), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, cidr, "free").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+                for cidr in ("87.101.190.64/27", "87.101.190.96/27")  # same space as the CST records
+            ]
+            composite = app.cst_composite_from_group(connection, rows, members)
+        self.assertEqual((composite.kind, composite.item.status, composite.operations), (app.CST_COMPOSITE_RELEASE, app.CST_COMPOSITE_IN_SYNC, []))
+        self.assertIn("nothing to send", composite.item.reason)
+
+    def test_released_space_with_different_shape_still_sends_missing_space(self):
+        composites = self.released_overlapping_records("87.101.190.96/27")  # local free block .64/26 also covers .64/27, unknown to CST
+        self.assertEqual(len(composites), 1)
+        self.assertEqual([op for _resource, op in composites[0].operations], ["DELETE", "DELETE", "SEND"])
+
+    def test_ambiguous_slash_dates_are_month_first(self):
+        self.assertEqual(app.cst_date_value("11/05/2026"), "2026-11-05T00:00:00+03:00")
+        self.assertEqual(app.cst_date_value("11/21/2026"), "2026-11-21T00:00:00+03:00")
+        self.assertEqual(app.cst_date_value("21/11/2026"), "2026-11-21T00:00:00+03:00")
+
+    def test_fast_free_space_matches_previous_algorithm(self):
+        import random
+        rng = random.Random(11)
+        for _ in range(300):
+            container = ip_network(f"10.{rng.randint(0, 255)}.0.0/{rng.randint(16, 26)}", strict=False)
+            allocated = [
+                ip_network(f"{app.IPv4Address(int(container.network_address) + rng.randint(0, container.num_addresses - 1))}/{rng.randint(container.prefixlen, 32)}", strict=False)
+                for _ in range(rng.randint(0, 30))
+            ]
+            self.assertEqual(app.subtract_allocated_networks(container, allocated), app.subtract_allocated_networks_reference(container, allocated))
+
+    def test_overlap_index_follows_every_change(self):
+        def full_scan(candidate):
+            return [a.id for a in app.list_assignments_from_db() if app.assignment_active_for_conflict(a) and candidate.overlaps(app.network_of(a))]
+        probe = ip_network("87.101.190.0/26")
+        self.load_assignment("87.101.190.0/30", 4, "One")
+        self.assertEqual([a.id for a in app.assignment_overlap_candidates(probe)], full_scan(probe))
+        self.load_assignment("87.101.190.8/29", 8, "Two")
+        self.assertEqual(len(app.assignment_overlap_candidates(probe)), 2, "new row seen without a full reload")
+        with app.connect() as connection:
+            first = connection.execute("SELECT id FROM assignments WHERE cidr = '87.101.190.0/30'").fetchone()[0]
+            connection.execute("UPDATE assignments SET status = 'Retired' WHERE id = ?", (first,))
+        self.assertEqual([a.id for a in app.assignment_overlap_candidates(probe)], full_scan(probe))
+        self.assertEqual(len(full_scan(probe)), 1)
+
+    def test_free_blocks_rebuilt_after_any_change(self):
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            self.assertEqual(app.materialize_bulk_unassigned_fragments(connection), (0, 0), "nothing changed: skipped")
+            connection.commit()
+            self.load_assignment("87.101.190.0/30", 4, "Someone")  # change made by another connection
+            app.materialize_bulk_unassigned_fragments(connection)
+            free = {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}
+            self.assertIn("87.101.190.4/30", free, "rebuilt after another connection's change")
+            connection.execute("DELETE FROM ip_resources WHERE source_entity_type = ? AND cidr = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "87.101.190.4/30"))
+            app.materialize_bulk_unassigned_fragments(connection)
+            self.assertIn("87.101.190.4/30", {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}, "rebuilt after this connection's change")
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            free = {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}
+        self.assertIn("87.101.190.4/30", free, "rebuilt after the change")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
