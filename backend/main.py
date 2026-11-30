@@ -1240,8 +1240,18 @@ LOCAL_ALLOCATED_POOL_SOURCE_SYSTEM = "Local Allocated Pool Bulk Import"
 ACTION_FLAGS = {"N", "U", "D", "S", "F"}
 
 
+class IpamConnection(sqlite3.Connection):
+    """sqlite3 connection that can remember per-connection derived state (see materialize_bulk_unassigned_fragments)."""
+
+    materialized_state: tuple[int, int] | None = None
+
+    def rollback(self) -> None:
+        self.materialized_state = None
+        super().rollback()
+
+
 def connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_MS / 1000)
+    connection = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_MS / 1000, factory=IpamConnection)
     connection.row_factory = sqlite3.Row
     connection.execute(f"PRAGMA busy_timeout = {DB_BUSY_TIMEOUT_MS}")
     connection.execute("PRAGMA synchronous = NORMAL")
@@ -3343,6 +3353,32 @@ def network_difference(container: IPv4Network, removed: IPv4Network) -> list[IPv
 
 
 def subtract_allocated_networks(container: IPv4Network, allocated_networks: list[IPv4Network]) -> list[IPv4Network]:
+    """Free space of the container as CIDR blocks (largest aligned blocks per gap), in address order.
+
+    One pass over the allocations merged into address ranges: linear in their number, instead of
+    re-splitting every free block for every allocation.
+    """
+    low, high = int(container.network_address), int(container.broadcast_address)
+    ranges = sorted(
+        (max(int(item.network_address), low), min(int(item.broadcast_address), high))
+        for item in allocated_networks
+        if int(item.network_address) <= high and int(item.broadcast_address) >= low
+    )
+    free_blocks: list[IPv4Network] = []
+    cursor = low
+    for start, end in ranges:
+        if start > cursor:
+            free_blocks.extend(summarize_address_range(IPv4Address(cursor), IPv4Address(start - 1)))
+        cursor = max(cursor, end + 1)
+        if cursor > high:
+            break
+    if cursor <= high:
+        free_blocks.extend(summarize_address_range(IPv4Address(cursor), IPv4Address(high)))
+    return sorted(free_blocks, key=lambda item: (int(item.network_address), item.prefixlen))
+
+
+def subtract_allocated_networks_reference(container: IPv4Network, allocated_networks: list[IPv4Network]) -> list[IPv4Network]:
+    """Previous (quadratic) implementation, kept only to check the fast one in tests."""
     free_blocks = [container]
     ordered = sorted(allocated_networks, key=lambda item: (int(item.network_address), item.prefixlen))
     for allocated in ordered:
@@ -3530,7 +3566,23 @@ def reconcile_cst_held_block_status(connection: sqlite3.Connection) -> int:
     return fixed
 
 
+def connection_data_state(connection: sqlite3.Connection) -> tuple[int, int]:
+    """Changes made on this connection and by others since it opened: equal values mean no data changed."""
+    return connection.total_changes, int(connection.execute("PRAGMA data_version").fetchone()[0])
+
+
 def materialize_bulk_unassigned_fragments(connection: sqlite3.Connection) -> tuple[int, int]:
+    # Rebuilding the free blocks only depends on the data: skip it when nothing changed since the last
+    # rebuild on this connection (one request used to rebuild them several times).
+    if getattr(connection, "materialized_state", None) is not None and connection.materialized_state == connection_data_state(connection):
+        return 0, 0
+    result = materialize_bulk_unassigned_fragments_now(connection)
+    if isinstance(connection, IpamConnection):
+        connection.materialized_state = connection_data_state(connection)
+    return result
+
+
+def materialize_bulk_unassigned_fragments_now(connection: sqlite3.Connection) -> tuple[int, int]:
     roots = top_level_public_pool_resources(connection)
     active_assignment_networks = active_public_assignment_networks_all(connection)
     # Free blocks CST already holds stay exactly as they are (no merge, so no DeleteLIR is needed);
@@ -5304,6 +5356,8 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_cst_jobs_batch ON cst_sync_jobs (batch_id);
             CREATE INDEX IF NOT EXISTS idx_cst_jobs_status ON cst_sync_jobs (status);
             CREATE INDEX IF NOT EXISTS idx_cst_jobs_transaction ON cst_sync_jobs (transaction_id);
+            CREATE INDEX IF NOT EXISTS idx_cst_jobs_resource ON cst_sync_jobs (resource_uuid, operation, status);
+            CREATE INDEX IF NOT EXISTS idx_cst_jobs_depends ON cst_sync_jobs (depends_on_job_id);
             CREATE INDEX IF NOT EXISTS idx_cst_ledger_cidr ON cst_transaction_ledger (cidr);
             CREATE INDEX IF NOT EXISTS idx_cst_ledger_status ON cst_transaction_ledger (last_status);
             CREATE INDEX IF NOT EXISTS idx_cst_ledger_resource ON cst_transaction_ledger (resource_uuid);
@@ -5449,6 +5503,7 @@ def init_db() -> None:
         sync_allocated_pool_resources(connection)
         refresh_ip_resource_pool_owners(connection)
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
+        connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
         remove_not_required_cst_jobs(connection)
@@ -6725,15 +6780,124 @@ def assignment_active_for_conflict(assignment: Assignment) -> bool:
 def assignment_conflict_customer_key(assignment: Assignment) -> str:
     return normalized_header(assignment.customer_name or assignment.organization_name or assignment.full_name or assignment.contact_name)
 
+ASSIGNMENT_GENERATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS assignment_changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, assignment_id TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS trg_assignment_changes_insert AFTER INSERT ON assignments
+BEGIN INSERT INTO assignment_changes (assignment_id) VALUES (NEW.id); END;
+CREATE TRIGGER IF NOT EXISTS trg_assignment_changes_update AFTER UPDATE ON assignments
+BEGIN INSERT INTO assignment_changes (assignment_id) VALUES (NEW.id); INSERT INTO assignment_changes (assignment_id) SELECT OLD.id WHERE OLD.id != NEW.id; END;
+CREATE TRIGGER IF NOT EXISTS trg_assignment_changes_delete AFTER DELETE ON assignments
+BEGIN INSERT INTO assignment_changes (assignment_id) VALUES (OLD.id); END;
+"""
+ASSIGNMENT_CHANGES_KEEP = 20000  # change-log rows kept; an index further behind is rebuilt in full
+ASSIGNMENT_INDEX_MAX_DELTA = 2000  # more changed assignments than this: rebuild in full
+
+
+class AssignmentOverlapIndex:
+    """Active assignments as a sorted interval index, kept current from the trigger-maintained
+    assignment_changes log: a bulk load reads only the rows that changed, not every assignment for
+    every row. Results equal a full scan of list_assignments_from_db (newest first)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.db_path = ""
+        self.last_seq = -1
+        self.intervals: list[tuple[int, int, str, int]] = []  # (start, end, created_at, rowid), sorted
+        self.by_id: dict[str, tuple[tuple[int, int, str, int], Assignment]] = {}
+        self.by_key: dict[tuple[int, int, str, int], Assignment] = {}
+        self.widest = 0
+
+    @staticmethod
+    def columns() -> str:
+        return ", ".join(f"'' AS {name}" if name in {"siebel_payload_json", "service_characteristics"} else f'"{name}"' for name in Assignment.model_fields)
+
+    def entry(self, row: sqlite3.Row) -> tuple[tuple[int, int, str, int], Assignment] | None:
+        assignment = assignment_from_row(row)
+        if not assignment_active_for_conflict(assignment):
+            return None
+        try:
+            network = network_of(assignment)
+        except (HTTPException, ValueError):
+            return None
+        return (int(network.network_address), int(network.broadcast_address), str(assignment.created_at or ""), int(row["_rowid"])), assignment
+
+    def rebuild(self, connection: sqlite3.Connection, max_seq: int) -> None:
+        self.intervals, self.by_id, self.by_key, self.widest = [], {}, {}, 0
+        for row in connection.execute(f"SELECT rowid AS _rowid, {self.columns()} FROM assignments").fetchall():
+            item = self.entry(row)
+            if item is not None:
+                self.by_id[item[1].id] = item
+                self.by_key[item[0]] = item[1]
+                self.intervals.append(item[0])
+                self.widest = max(self.widest, item[0][1] - item[0][0])
+        self.intervals.sort()
+        self.last_seq = max_seq
+        self.db_path = str(DB_PATH)
+        connection.execute("DELETE FROM assignment_changes WHERE seq <= ?", (max_seq - ASSIGNMENT_CHANGES_KEEP,))
+
+    def refresh(self, connection: sqlite3.Connection) -> bool:
+        """Bring the index up to date; False when the change log is missing (no caching possible)."""
+        try:
+            bounds = connection.execute("SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM assignment_changes").fetchone()
+        except sqlite3.OperationalError:
+            return False
+        min_seq, max_seq = int(bounds[0]), int(bounds[1])
+        if self.db_path != str(DB_PATH) or self.last_seq < 0 or (min_seq and self.last_seq < min_seq - 1) or max_seq < self.last_seq:
+            self.rebuild(connection, max_seq)
+            return True
+        if max_seq == self.last_seq:
+            return True
+        changed = {str(row[0]) for row in connection.execute("SELECT DISTINCT assignment_id FROM assignment_changes WHERE seq > ?", (self.last_seq,)).fetchall()}
+        if len(changed) > ASSIGNMENT_INDEX_MAX_DELTA:
+            self.rebuild(connection, max_seq)
+            return True
+        for assignment_id in changed:
+            old = self.by_id.pop(assignment_id, None)
+            if old is not None:
+                self.by_key.pop(old[0], None)
+                position = bisect.bisect_left(self.intervals, old[0])
+                if position < len(self.intervals) and self.intervals[position] == old[0]:
+                    self.intervals.pop(position)
+            row = connection.execute(f"SELECT rowid AS _rowid, {self.columns()} FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+            item = self.entry(row) if row is not None else None
+            if item is not None:
+                self.by_id[assignment_id] = item
+                self.by_key[item[0]] = item[1]
+                bisect.insort(self.intervals, item[0])
+                self.widest = max(self.widest, item[0][1] - item[0][0])
+        self.last_seq = max_seq
+        return True
+
+    def overlapping(self, candidate: IPv4Network, excluded_ids: set[str]) -> list[Assignment]:
+        with connect() as connection:
+            release_expired_reservations(connection)  # as list_assignments_from_db did: expired reservations never block
+            with self.lock:
+                if not self.refresh(connection):
+                    return [
+                        assignment for assignment in list_assignments_from_db()
+                        if assignment.id not in excluded_ids and assignment_active_for_conflict(assignment) and candidate.overlaps(network_of(assignment))
+                    ]
+                low, high = int(candidate.network_address), int(candidate.broadcast_address)
+                keys: list[tuple[int, int, str, int]] = []
+                index = bisect.bisect_right(self.intervals, (high, 1 << 33, "", 0))
+                while index > 0:
+                    index -= 1
+                    key = self.intervals[index]
+                    if key[0] + self.widest < low:
+                        break  # no earlier interval can reach the candidate
+                    if key[1] >= low:
+                        keys.append(key)
+                found = [(key, self.by_key[key]) for key in keys if self.by_key[key].id not in excluded_ids]
+        # newest first, as list_assignments_from_db orders them (created_at DESC, then table order)
+        found.sort(key=lambda item: (item[0][2], -item[0][3]), reverse=True)
+        return [assignment.model_copy() for _key, assignment in found]
+
+
+ASSIGNMENT_OVERLAP_INDEX = AssignmentOverlapIndex()
+
+
 def assignment_overlap_candidates(candidate: IPv4Network, excluded_assignment_ids: set[str] | None = None) -> list[Assignment]:
-    excluded_assignment_ids = excluded_assignment_ids or set()
-    overlaps: list[Assignment] = []
-    for assignment in list_assignments_from_db():
-        if assignment.id in excluded_assignment_ids or not assignment_active_for_conflict(assignment):
-            continue
-        if candidate.overlaps(network_of(assignment)):
-            overlaps.append(assignment)
-    return overlaps
+    return ASSIGNMENT_OVERLAP_INDEX.overlapping(candidate, excluded_assignment_ids or set())
 
 
 def assignment_conflict_message(candidate: IPv4Network, overlaps: list[Assignment]) -> str:
@@ -8273,10 +8437,21 @@ def cst_recorded_assignment_status(connection: sqlite3.Connection, transaction_i
         return None
 
 
+_ACTIVE_ROWS_BY_RESOURCE_CACHE: tuple[object, object] = (None, None)  # (active list kept alive, its index); replaced atomically
+
+
 def cst_active_rows_by_resource(active: list[tuple[int, int, sqlite3.Row]]) -> dict[str, list[sqlite3.Row]]:
-    by_resource: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    """Active CST records per local resource uuid. The same `active` list is indexed once (it is
+    built per request and never modified), not on every call."""
+    global _ACTIVE_ROWS_BY_RESOURCE_CACHE
+    cached_list, cached_index = _ACTIVE_ROWS_BY_RESOURCE_CACHE
+    if cached_list is active and cached_index is not None:
+        return cached_index  # type: ignore[return-value]
+    grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
     for _start, _end, row in active:
-        by_resource[str(row["resource_uuid"])].append(row)
+        grouped[str(row["resource_uuid"])].append(row)
+    by_resource = dict(grouped)  # plain dict: a lookup of a missing key never adds it to the shared index
+    _ACTIVE_ROWS_BY_RESOURCE_CACHE = (active, by_resource)
     return by_resource
 
 

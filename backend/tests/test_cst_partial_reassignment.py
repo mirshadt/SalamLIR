@@ -834,6 +834,48 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(app.cst_date_value("11/21/2026"), "2026-11-21T00:00:00+03:00")
         self.assertEqual(app.cst_date_value("21/11/2026"), "2026-11-21T00:00:00+03:00")
 
+    def test_fast_free_space_matches_previous_algorithm(self):
+        import random
+        rng = random.Random(11)
+        for _ in range(300):
+            container = ip_network(f"10.{rng.randint(0, 255)}.0.0/{rng.randint(16, 26)}", strict=False)
+            allocated = [
+                ip_network(f"{app.IPv4Address(int(container.network_address) + rng.randint(0, container.num_addresses - 1))}/{rng.randint(container.prefixlen, 32)}", strict=False)
+                for _ in range(rng.randint(0, 30))
+            ]
+            self.assertEqual(app.subtract_allocated_networks(container, allocated), app.subtract_allocated_networks_reference(container, allocated))
+
+    def test_overlap_index_follows_every_change(self):
+        def full_scan(candidate):
+            return [a.id for a in app.list_assignments_from_db() if app.assignment_active_for_conflict(a) and candidate.overlaps(app.network_of(a))]
+        probe = ip_network("87.101.190.0/26")
+        self.load_assignment("87.101.190.0/30", 4, "One")
+        self.assertEqual([a.id for a in app.assignment_overlap_candidates(probe)], full_scan(probe))
+        self.load_assignment("87.101.190.8/29", 8, "Two")
+        self.assertEqual(len(app.assignment_overlap_candidates(probe)), 2, "new row seen without a full reload")
+        with app.connect() as connection:
+            first = connection.execute("SELECT id FROM assignments WHERE cidr = '87.101.190.0/30'").fetchone()[0]
+            connection.execute("UPDATE assignments SET status = 'Retired' WHERE id = ?", (first,))
+        self.assertEqual([a.id for a in app.assignment_overlap_candidates(probe)], full_scan(probe))
+        self.assertEqual(len(full_scan(probe)), 1)
+
+    def test_free_blocks_rebuilt_after_any_change(self):
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            self.assertEqual(app.materialize_bulk_unassigned_fragments(connection), (0, 0), "nothing changed: skipped")
+            connection.commit()
+            self.load_assignment("87.101.190.0/30", 4, "Someone")  # change made by another connection
+            app.materialize_bulk_unassigned_fragments(connection)
+            free = {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}
+            self.assertIn("87.101.190.4/30", free, "rebuilt after another connection's change")
+            connection.execute("DELETE FROM ip_resources WHERE source_entity_type = ? AND cidr = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "87.101.190.4/30"))
+            app.materialize_bulk_unassigned_fragments(connection)
+            self.assertIn("87.101.190.4/30", {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}, "rebuilt after this connection's change")
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            free = {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}
+        self.assertIn("87.101.190.4/30", free, "rebuilt after the change")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
