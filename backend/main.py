@@ -1,6 +1,7 @@
 from datetime import datetime, time as datetime_time, timedelta, timezone
 from collections import defaultdict
 import base64
+import bisect
 import csv
 import hashlib
 import hmac
@@ -2880,7 +2881,7 @@ CST_DATE_MONTHS = {name: index for index, name in enumerate(["jan", "feb", "mar"
 
 
 def cst_parse_date(text: str) -> datetime | None:
-    """Parse a date as found in source sheets: ISO, dd/mm/yyyy (or mm/dd/yyyy when the day is > 12),
+    """Parse a date as found in source sheets: ISO, mm/dd/yyyy (dd/mm/yyyy only when the first number is > 12),
     dd-mm-yyyy, dd.mm.yyyy, yyyy/mm/dd, 21-Nov-2025, 21 November 2025, Nov 21 2025, Excel serials;
     an optional time after the date is ignored unless the value is full ISO."""
     text = str(text or "").strip()
@@ -2911,9 +2912,9 @@ def cst_parse_date(text: str) -> datetime | None:
     match = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})", date_part)
     if match:
         first, second, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
-        if second > 12 and first <= 12:
-            return build(year, first, second)  # mm/dd/yyyy
-        return build(year, second, first)  # dd/mm/yyyy (local convention)
+        if first > 12:
+            return build(year, second, first)  # dd/mm/yyyy: the first number cannot be a month
+        return build(year, first, second)  # mm/dd/yyyy, as in the IP tool / Siebel exports (11/21/2026)
     match = re.fullmatch(r"(\d{1,2})[-/ .]([A-Za-z]{3,9})[-/ .,]+(\d{2}|\d{4})", date_part)
     if match and match.group(2)[:3].lower() in CST_DATE_MONTHS:
         return build(int(match.group(3)), CST_DATE_MONTHS[match.group(2)[:3].lower()], int(match.group(1)))
@@ -3462,6 +3463,19 @@ def adopt_cst_held_free_block(connection: sqlite3.Connection, network: IPv4Netwo
     return block
 
 
+def cst_record_change_in_flight(connection: sqlite3.Connection, transaction_id: str) -> bool:
+    """A queued or running job would still change this CST record (anything but an UpdateLIR to Unassigned)."""
+    for job in connection.execute(
+        "SELECT operation, payload_json FROM cst_sync_jobs WHERE transaction_id = ? AND status IN ('PENDING', 'RUNNING', 'BLOCKED')",
+        (transaction_id,),
+    ).fetchall():
+        if str(job["operation"]) != "UPDATE":
+            return True
+        if cst_status_from_payload(cst_payload_record_from_json(str(job["payload_json"] or ""))) not in (None, 1):
+            return True
+    return False
+
+
 def reconcile_cst_held_block_status(connection: sqlite3.Connection) -> int:
     """Unassigned local blocks that CST holds as Unassigned with the same CIDR are CST in sync.
 
@@ -3499,10 +3513,12 @@ def reconcile_cst_held_block_status(connection: sqlite3.Connection) -> int:
         )
         if row is None or cst_recorded_assignment_status(connection, str(row["transaction_id"])) != 1:
             continue
-        linked = connection.execute("SELECT cidr FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone()
+        if cst_record_change_in_flight(connection, str(row["transaction_id"])):
+            continue  # a queued DeleteLIR/SendLIR/assigning UpdateLIR will still change this record
         if str(row["resource_uuid"]) != str(block["resource_uuid"]):
-            if linked is not None and str(linked["cidr"]) == str(block["cidr"]):
-                continue  # another local subnet with this CIDR already mirrors the record
+            linked = connection.execute("SELECT cidr, source_entity_type FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone()
+            if linked is not None and (str(linked["cidr"]) == str(block["cidr"]) or str(linked["source_entity_type"]) != BULK_UNASSIGNED_FRAGMENT_SOURCE):
+                continue  # another local subnet mirrors the record, or a live subnet is linked to it
             connection.execute("UPDATE cst_transaction_ledger SET resource_uuid = ? WHERE transaction_id = ?", (str(block["resource_uuid"]), str(row["transaction_id"])))
         connection.execute(
             "UPDATE ip_resources SET cst_sync_status = 'SUCCESS', transaction_id = ?, action_flag = 'S', updated_at = ? WHERE resource_uuid = ?",
@@ -5657,7 +5673,7 @@ def patch_pending_jobs_for_termination_policy(connection: sqlite3.Connection) ->
     ).fetchall()
     patched = {"deletes": 0, "dependents": 0, "batches": 0}
     batches: set[str] = set()
-    note = "Not required: termination keeps the CST record Unassigned (UpdateLIR only, no DeleteLIR)"
+    note = CST_TERMINATION_NOT_REQUIRED_NOTE
     for delete in deletes:
         ledger = connection.execute("SELECT retired_at FROM cst_transaction_ledger WHERE transaction_id = ?", (str(delete["transaction_id"]),)).fetchone()
         if ledger is not None and str(ledger["retired_at"] or ""):
@@ -5694,6 +5710,13 @@ def patch_pending_jobs_for_termination_policy(connection: sqlite3.Connection) ->
     return patched
 
 
+CST_TERMINATION_NOT_REQUIRED_NOTE = "Not required: termination keeps the CST record Unassigned (UpdateLIR only, no DeleteLIR)"
+CST_ALREADY_APPLIED_PREFIX = "Already applied in CST"
+# Only these NOT_REQUIRED jobs are taken out of batches: steps replaced by the termination rule, by a
+# newer migration batch, or already applied. Other NOT_REQUIRED history (e.g. private ranges) stays.
+CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX)
+
+
 def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: str = "") -> dict[str, int]:
     """Take NOT_REQUIRED jobs out of their batches; they are never sent to CST.
 
@@ -5701,14 +5724,24 @@ def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: 
     Unassigned only). A job chained after a removed one inherits its dependency, so the chain order
     is kept. A batch left with no jobs is removed. Each removed job is kept in the audit trail.
     """
-    rows = connection.execute("SELECT * FROM cst_sync_jobs WHERE status = 'NOT_REQUIRED' AND batch_id != ? ORDER BY batch_id, sequence_no", (keep_batch_id,)).fetchall()
+    rows = connection.execute(
+        f"""
+        SELECT * FROM cst_sync_jobs
+        WHERE status = 'NOT_REQUIRED' AND batch_id != ?
+          AND ({' OR '.join("last_error LIKE ?" for _ in CST_REMOVABLE_NOT_REQUIRED_REASONS)})
+        ORDER BY batch_id, sequence_no
+        """,
+        (keep_batch_id, *[f"{reason}%" for reason in CST_REMOVABLE_NOT_REQUIRED_REASONS]),
+    ).fetchall()
     if not rows:
         return {"jobs": 0, "batches": 0, "emptyBatches": 0}
     batches: set[str] = set()
     for row in rows:
+        # Read the dependency now: an earlier removal in this loop may have re-pointed this job.
+        current = connection.execute("SELECT depends_on_job_id FROM cst_sync_jobs WHERE id = ?", (str(row["id"]),)).fetchone()
         connection.execute(
             "UPDATE cst_sync_jobs SET depends_on_job_id = ? WHERE depends_on_job_id = ?",
-            (str(row["depends_on_job_id"] or ""), str(row["id"])),
+            (str(current["depends_on_job_id"] or "") if current else "", str(row["id"])),
         )
         connection.execute("DELETE FROM cst_sync_jobs WHERE id = ?", (str(row["id"]),))
         batches.add(str(row["batch_id"]))
@@ -5736,7 +5769,16 @@ def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: 
     return result
 
 
-CST_APPLIED_COMPARE_IGNORED_KEYS = frozenset({"transactionId", "updateDate"})
+CST_APPLIED_COMPARE_IGNORED_KEYS = frozenset({"transactionId", "updateDate", "ipSubnet", "asn", "ipVersionId", "serviceProviderId"})
+
+
+def cst_payload_matches(wanted_json: str, held_json: str) -> bool:
+    """CST's held record already has every value the wanted payload would send (keys CST cannot
+    change, the Transaction ID and the update date are not compared)."""
+    wanted = cst_payload_record_from_json(wanted_json)
+    held = cst_payload_record_from_json(held_json)
+    keys = [key for key in wanted if key not in CST_APPLIED_COMPARE_IGNORED_KEYS]
+    return bool(keys and held) and all(cst_values_equal(wanted[key], held.get(key)) for key in keys)
 
 
 def cst_payload_record_from_json(payload_json: str) -> dict:
@@ -5768,7 +5810,7 @@ def cst_job_already_applied(connection: sqlite3.Connection, job: sqlite3.Row) ->
     transaction_id = str(job["transaction_id"])
     ledger = connection.execute("SELECT * FROM cst_transaction_ledger WHERE transaction_id = ?", (transaction_id,)).fetchone()
     if operation == "DELETE":
-        return "Already deleted in CST (Transaction ID retired)" if ledger is not None and str(ledger["retired_at"] or "") else ""
+        return f"{CST_ALREADY_APPLIED_PREFIX}: record already deleted (Transaction ID retired)" if ledger is not None and str(ledger["retired_at"] or "") else ""
     if operation == "UPDATE":
         if ledger is not None and str(ledger["retired_at"] or ""):
             return ""
@@ -5778,13 +5820,8 @@ def cst_job_already_applied(connection: sqlite3.Connection, job: sqlite3.Row) ->
         ).fetchone()
         if last is None:
             return ""
-        wanted = cst_payload_record_from_json(str(job["payload_json"] or ""))
-        held = cst_payload_record_from_json(str(last["payload_json"] or ""))
-        keys = [key for key in wanted if key not in CST_APPLIED_COMPARE_IGNORED_KEYS]
-        if not keys or not held:
-            return ""
-        if all(cst_values_equal(wanted[key], held.get(key)) for key in keys):
-            return "Already applied in CST: the last successful update of this Transaction ID has the same values"
+        if cst_payload_matches(str(job["payload_json"] or ""), str(last["payload_json"] or "")):
+            return f"{CST_ALREADY_APPLIED_PREFIX}: the last successful update of this Transaction ID has the same values"
         return ""
     if operation == "SEND":
         try:
@@ -5798,8 +5835,16 @@ def cst_job_already_applied(connection: sqlite3.Connection, job: sqlite3.Row) ->
                 "SELECT 1 FROM cst_sync_jobs WHERE transaction_id = ? AND operation = 'DELETE' AND status IN ('PENDING', 'FAILED', 'BLOCKED', 'RUNNING')",
                 (str(row["transaction_id"]),),
             ).fetchone()
-            if being_deleted is None:
-                return f"Already in CST: {network} is held with Transaction ID {row['transaction_id']}"
+            if being_deleted is not None:
+                continue
+            last = connection.execute(
+                "SELECT payload_json FROM cst_sync_jobs WHERE transaction_id = ? AND operation IN ('SEND', 'UPDATE') AND status = 'SUCCESS' ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+                (str(row["transaction_id"]),),
+            ).fetchone()
+            # Only when CST's record already carries the same content: a SEND with new data (e.g. a new
+            # customer on a CIDR CST holds as Unassigned) is still needed, as an UpdateLIR of that record.
+            if last is not None and cst_payload_matches(str(job["payload_json"] or ""), str(last["payload_json"] or "")):
+                return f"{CST_ALREADY_APPLIED_PREFIX}: {network} is held with the same values (Transaction ID {row['transaction_id']})"
         return ""
     return ""
 
@@ -8618,15 +8663,33 @@ def cst_plan_release(connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[
     return item, operations
 
 
+CST_COMPOSITE_IN_SYNC = "IN_SYNC"
+
+
 def cst_composite_from_group(connection: sqlite3.Connection, rows: list[sqlite3.Row], members: list[ResourceRecord], exempt_uuids: set[str] | None = None) -> CstComposite:
     item, operations = cst_plan_overlap_group(connection, rows, members, exempt_uuids)
     released = all(
         connection.execute("SELECT 1 FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone() is None for row in rows
     ) and all(member.source_entity_type == BULK_UNASSIGNED_FRAGMENT_SOURCE for member in members)
-    if released and item.status != "BLOCKED":
+    def covered(networks: list[IPv4Network]) -> list[tuple[int, int]]:
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted((int(network.network_address), int(network.broadcast_address)) for network in networks):
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    same_space = covered([normalize_network(str(row["cidr"])) for row in rows]) == covered([normalize_network(member.cidr) for member in members])
+    if released and same_space and item.status != "BLOCKED":
         # Termination keeps the CST record: UpdateLIR to Unassigned only, no DeleteLIR, no re-send of the space.
+        # (When the local free blocks cover different space than the CST records, the partial
+        # reassignment steps stay, so space CST does not hold yet is still sent.)
         operations = [(resource, operation) for resource, operation in operations if operation == "UPDATE" and resource.resource_uuid not in {member.resource_uuid for member in members}]
         item.operations = [f"UpdateLIR {resource.cidr} to Unassigned (Transaction ID {resource.transaction_id})" for resource, _operation in operations]
+        if not operations:
+            item.status = CST_COMPOSITE_IN_SYNC
+            item.reason = f"the space is already held in CST as Unassigned by {item.container_cidr}; nothing to send"
     return CstComposite(CST_COMPOSITE_RELEASE if released else CST_COMPOSITE_PARTIAL, rows, members, item, operations)
 
 
@@ -8641,7 +8704,7 @@ def cst_composites(connection: sqlite3.Connection) -> list[CstComposite]:
     active = cst_active_ledger_intervals(connection)
     seeds = cst_partial_reassignment_candidates(connection)
     groups, _plain = cst_overlap_groups(connection, seeds)
-    composites = [cst_composite_from_group(connection, rows, members) for rows, members in groups]
+    composites = [composite for composite in (cst_composite_from_group(connection, rows, members) for rows, members in groups) if composite.item.status != CST_COMPOSITE_IN_SYNC]
     grouped_transactions = {str(row["transaction_id"]) for composite in composites for row in composite.rows}
     local_uuids = {str(row["resource_uuid"]) for row in connection.execute("SELECT resource_uuid FROM ip_resources").fetchall()}
     for _start, _end, row in active:
@@ -8738,6 +8801,8 @@ def cst_send_resources(
             operations.extend(composite.operations)
             chains.extend([f"composite-{index}"] * len(composite.operations))
             included.append(composite)
+        elif composite.item.status == CST_COMPOSITE_IN_SYNC:
+            pass  # CST already holds the space as Unassigned: nothing to send, nothing to reject
         else:
             outcome.rejected.extend(
                 (member.resource_uuid, member.cidr, f"Overlaps CST record(s) {composite.item.container_cidr}: {composite.item.reason}")
@@ -11215,18 +11280,48 @@ DELETED_STATE_NOT_IN_CST = "Not held in CST"
 DELETED_STATE_OUTSIDE = "Outside managed pools"
 
 
+DELETED_STATE_NEWER_RECORD = "CIDR now held by a newer CST record"
+
+
 def deleted_assignment_states(connection: sqlite3.Connection, records: list[DeletedAssignmentRecord]) -> list[DeletedAssignmentRecord]:
     """How each deleted assignment's subnet stands against CST, for consistency with CST LIR.
 
-    The CST record of a deleted assignment is found by CIDR in the transaction ledger. When CST still
-    holds it, the local subnet should exist with the same Transaction ID: as an unassigned block
+    The deleted assignment's CST record is its stored Transaction ID; for older rows without one, the
+    CST record of the same CIDR that existed when the assignment was deleted (a record created after
+    the deletion belongs to someone else and is never attributed to it). When CST still holds the
+    record, the local subnet should exist with the same Transaction ID: as an unassigned block
     (termination keeps the record) or reused by a new assignment of the same CIDR.
     """
-    active_by_cidr: dict[str, sqlite3.Row] = {}
-    for _start, _end, row in cst_active_ledger_intervals(connection):
-        active_by_cidr.setdefault(str(normalize_network(str(row["cidr"]))), row)
-    assignments = [assignment for assignment in (assignment_from_row(row) for row in connection.execute("SELECT * FROM assignments").fetchall()) if assignment_active_for_conflict(assignment)]
+    active_rows = [row for _start, _end, row in cst_active_ledger_intervals(connection)]
+    active_by_tx = {str(row["transaction_id"]): row for row in active_rows}
+    active_by_cidr: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for row in active_rows:
+        active_by_cidr[str(normalize_network(str(row["cidr"])))].append(row)
+    queued_unassign = {
+        str(job["transaction_id"]): str(job["batch_id"])
+        for job in connection.execute("SELECT transaction_id, batch_id FROM cst_sync_jobs WHERE operation = 'UPDATE' AND status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED')").fetchall()
+    }
+    active_assignments = [assignment for assignment in (assignment_from_row(row) for row in connection.execute("SELECT * FROM assignments").fetchall()) if assignment_active_for_conflict(assignment)]
+    intervals = sorted(
+        [(int(network_of(assignment).network_address), int(network_of(assignment).broadcast_address), assignment) for assignment in active_assignments],
+        key=lambda item: (item[0], item[1]),
+    )
+    starts = [start for start, _end, _assignment in intervals]
+    widest = max((end - start for start, end, _assignment in intervals), default=0)
     roots = [normalize_network(root.cidr) for root in top_level_public_pool_resources(connection)]
+
+    def overlapping_assignment(network: IPv4Network) -> Assignment | None:
+        low, high = int(network.network_address), int(network.broadcast_address)
+        index = bisect.bisect_right(starts, high)
+        while index > 0:
+            index -= 1
+            start, end, assignment = intervals[index]
+            if start + widest < low:
+                break
+            if end >= low:
+                return assignment
+        return None
+
     result: list[DeletedAssignmentRecord] = []
     for record in records:
         item = record.model_copy()
@@ -11235,17 +11330,35 @@ def deleted_assignment_states(connection: sqlite3.Connection, records: list[Dele
         except HTTPException:
             result.append(item)
             continue
-        row = active_by_cidr.get(str(network))
-        if row is None:
-            retired = connection.execute("SELECT transaction_id FROM cst_transaction_ledger WHERE cidr = ? AND retired_at != '' ORDER BY retired_at DESC LIMIT 1", (str(network),)).fetchone()
-            item.local_state = DELETED_STATE_RETIRED if retired else DELETED_STATE_NOT_IN_CST
-            item.local_state_detail = f"Transaction ID {retired['transaction_id']} was deleted in CST and cannot be reused" if retired else "No CST record to restore"
-            result.append(item)
-            continue
-        status_id = cst_recorded_assignment_status(connection, str(row["transaction_id"]))
+        row: sqlite3.Row | None = None
+        if record.cst_transaction_id:
+            row = active_by_tx.get(record.cst_transaction_id)
+            if row is None:
+                retired = connection.execute("SELECT transaction_id, retired_at FROM cst_transaction_ledger WHERE transaction_id = ?", (record.cst_transaction_id,)).fetchone()
+                item.local_state = DELETED_STATE_RETIRED if retired is not None and str(retired["retired_at"] or "") else DELETED_STATE_NOT_IN_CST
+                item.local_state_detail = f"Transaction ID {record.cst_transaction_id} was deleted in CST and cannot be reused" if item.local_state == DELETED_STATE_RETIRED else "No CST record to restore"
+                result.append(item)
+                continue
+        else:
+            same_cidr = active_by_cidr.get(str(network), [])
+            row = next((item_row for item_row in same_cidr if not record.deleted_at or str(item_row["first_used_at"] or "") <= record.deleted_at), None)
+            if row is None and same_cidr:
+                item.local_state = DELETED_STATE_NEWER_RECORD
+                item.local_state_detail = f"Transaction ID {same_cidr[0]['transaction_id']} was created after this deletion and belongs to a later assignment"
+                result.append(item)
+                continue
+            if row is None:
+                retired = connection.execute("SELECT transaction_id FROM cst_transaction_ledger WHERE cidr = ? AND retired_at != '' AND first_used_at <= ? ORDER BY retired_at DESC LIMIT 1", (str(network), record.deleted_at or "9999")).fetchone()
+                item.local_state = DELETED_STATE_RETIRED if retired else DELETED_STATE_NOT_IN_CST
+                item.local_state_detail = f"Transaction ID {retired['transaction_id']} was deleted in CST and cannot be reused" if retired else "No CST record to restore"
+                result.append(item)
+                continue
+            item.cst_transaction_id = str(row["transaction_id"])
+        transaction_id = str(row["transaction_id"])
+        status_id = cst_recorded_assignment_status(connection, transaction_id)
         item.cst_record_status = assignment_status_id_name(status_id) if status_id else "Unknown"
-        item.cst_transaction_id = item.cst_transaction_id or str(row["transaction_id"])
         local = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),)).fetchone()
+        overlapping = overlapping_assignment(network)
         if local is not None and normalize_network(str(local["cidr"])) == network:
             local_resource = resource_from_row(local)
             if local_resource.source_entity_type == "assignment":
@@ -11253,10 +11366,13 @@ def deleted_assignment_states(connection: sqlite3.Connection, records: list[Dele
                 item.local_state_detail = f"Now assigned to {local_resource.customer_name or local_resource.organization_name}"
             else:
                 item.local_state = DELETED_STATE_RESTORED
-                pending = cst_resource_pending_update(connection, local_resource) is not None
-                item.local_state_detail = "CST still shows it assigned: UpdateLIR to Unassigned waits in Create Migration Job" if pending else "In sync with CST"
-        elif any(network.overlaps(network_of(assignment)) for assignment in assignments):
-            overlapping = next(assignment for assignment in assignments if network.overlaps(network_of(assignment)))
+                if status_id == 1:
+                    item.local_state_detail = "In sync with CST"
+                elif transaction_id in queued_unassign:
+                    item.local_state_detail = f"CST still shows it assigned: UpdateLIR to Unassigned is queued in batch {queued_unassign[transaction_id]}; push pending jobs"
+                else:
+                    item.local_state_detail = "CST still shows it assigned: UpdateLIR to Unassigned waits in Create Migration Job"
+        elif overlapping is not None:
             item.local_state = DELETED_STATE_OVERLAP
             item.local_state_detail = f"{overlapping.cidr} ({overlapping.customer_name}) uses this space: handled by the partial reassignment rule"
         elif not any(network.subnet_of(root) and network != root for root in roots):
@@ -11264,7 +11380,7 @@ def deleted_assignment_states(connection: sqlite3.Connection, records: list[Dele
             item.local_state_detail = "No public pool covers it; it cannot be re-created as a free block"
         else:
             item.local_state = DELETED_STATE_RESTORABLE
-            item.local_state_detail = f"Restore re-creates it as an unassigned block with Transaction ID {row['transaction_id']}"
+            item.local_state_detail = f"Restore re-creates it as an unassigned block with Transaction ID {transaction_id}"
         result.append(item)
     return result
 
@@ -11299,7 +11415,7 @@ def restore_deleted_assignment_blocks(dry_run: bool = True) -> DeletedAssignment
                     result.already_restored += 1
                 else:
                     result.restored += 1
-                if "waits in Create Migration Job" in record.local_state_detail:
+                if record.local_state_detail.startswith("CST still shows it assigned"):
                     result.pending_unassign += 1
             elif record.local_state == DELETED_STATE_RESTORABLE:
                 result.restored += 1 if dry_run else 0
