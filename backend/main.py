@@ -2876,24 +2876,67 @@ def cst_payload_mobile_number(resource: ResourceRecord) -> str:
     return ""
 
 
+CST_DATE_MONTHS = {name: index for index, name in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)}
+
+
+def cst_parse_date(text: str) -> datetime | None:
+    """Parse a date as found in source sheets: ISO, dd/mm/yyyy (or mm/dd/yyyy when the day is > 12),
+    dd-mm-yyyy, dd.mm.yyyy, yyyy/mm/dd, 21-Nov-2025, 21 November 2025, Nov 21 2025, Excel serials;
+    an optional time after the date is ignored unless the value is full ISO."""
+    text = str(text or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        pass
+    if re.fullmatch(r"\d{5}(\.\d+)?", text):  # Excel serial day number
+        serial = float(text)
+        if 20000 <= serial <= 80000:
+            return datetime(1899, 12, 30) + timedelta(days=int(serial))
+        return None
+
+    def build(year: int, month: int, day: int) -> datetime | None:
+        if year < 100:
+            year += 2000
+        try:
+            return datetime(year, month, day)
+        except ValueError:
+            return None
+
+    date_part = re.split(r"[ T](?=\d{1,2}:\d{2})", text, maxsplit=1)[0].strip().rstrip(",")
+    match = re.fullmatch(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", date_part)
+    if match:
+        return build(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    match = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})", date_part)
+    if match:
+        first, second, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if second > 12 and first <= 12:
+            return build(year, first, second)  # mm/dd/yyyy
+        return build(year, second, first)  # dd/mm/yyyy (local convention)
+    match = re.fullmatch(r"(\d{1,2})[-/ .]([A-Za-z]{3,9})[-/ .,]+(\d{2}|\d{4})", date_part)
+    if match and match.group(2)[:3].lower() in CST_DATE_MONTHS:
+        return build(int(match.group(3)), CST_DATE_MONTHS[match.group(2)[:3].lower()], int(match.group(1)))
+    match = re.fullmatch(r"([A-Za-z]{3,9})[-/ .]+(\d{1,2})(?:st|nd|rd|th)?[-/ .,]+(\d{4})", date_part)
+    if match and match.group(1)[:3].lower() in CST_DATE_MONTHS:
+        return build(int(match.group(3)), CST_DATE_MONTHS[match.group(1)[:3].lower()], int(match.group(2)))
+    return None
+
+
 def cst_date_value(value: str, default: str = "") -> str:
+    """CST date-time (ISO 8601 with +03:00). A value that is not a date is returned unchanged; the
+    data quality check then stops the job before CST is called."""
     text = str(value or "").strip() or str(default or "").strip()
     if not text:
         return ""
-    normalized = text.replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
-        if not match:
-            return text
-        parsed = datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)), tzinfo=CST_API_TIMEZONE)
+    parsed = cst_parse_date(text)
+    if parsed is None:
+        return text
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=CST_API_TIMEZONE)
     else:
         parsed = parsed.astimezone(CST_API_TIMEZONE)
     return parsed.isoformat(timespec="seconds")
-
 
 
 def cst_payload_service_description(resource: ResourceRecord, assignment_status_id: int) -> str:
@@ -3189,6 +3232,9 @@ def cst_data_quality_issues(resource: ResourceRecord, operation: str, payload: d
     assignment_status_id = cst_int_value(record.get("assignmentStatusId"), resource.assignment_status_id)
     ownership_type = (resource.ownership_type or "").upper()
     issues: list[str] = []
+    for date_key in ("assignmentDate", "updateDate"):
+        if str(record.get(date_key) or "").strip() and cst_parse_date(str(record.get(date_key))) is None:
+            issues.append(f"{date_key} '{record.get(date_key)}' is not a valid date (use YYYY-MM-DD)")
     if assignment_status_id == 1:
         return issues
     if assignment_status_id == 3:

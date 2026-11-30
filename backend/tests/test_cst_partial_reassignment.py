@@ -737,6 +737,16 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(self.statuses(changed[0].batch_id), [("UPDATE", "PENDING")], "a real change stays queued")
         self.assertEqual(self.calls, [], "CST is not called")
 
+    def test_cst_dates_accept_sheet_formats(self):
+        for raw in ("2025-11-21", "21/11/2025", "11/21/2025", "21-Nov-2025", "21 November 2025", "Nov 21, 2025", "45982", "21.11.2025", "2025/11/21 10:00", "2025-11-21 00:00:00"):
+            self.assertEqual(app.cst_date_value(raw), "2025-11-21T00:00:00+03:00", raw)
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+        bad = held.model_copy(update={"assignment_status_id": 3, "organization_name": "Acme", "assignment_date": "soon"})
+        payload = app.cst_payload_for_resource(bad, "SEND", "tx", "c")
+        self.assertEqual(payload["data"][0]["assignmentDate"], "soon")
+        self.assertIn("assignmentDate 'soon' is not a valid date (use YYYY-MM-DD)", app.cst_data_quality_issues(bad, "SEND", payload), "stopped before CST is called")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
