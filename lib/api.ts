@@ -1276,6 +1276,13 @@ export async function retryCstJob(jobId: string) {
   return data;
 }
 
+export type CstBatchDeleteResult = { batch_id: string; removed_jobs: number; kept_success_jobs: number; batch_removed: boolean; message: string };
+
+export async function deleteCstBatch(batchId: string) {
+  const { data } = await api.delete<CstBatchDeleteResult>(`/cst/batches/${batchId}`);
+  return data;
+}
+
 export async function retryFailedCstBatch(batchId: string) {
   const { data } = await api.post<CstSyncJob[]>(`/cst/batches/${batchId}/retry-failed`);
   return data;

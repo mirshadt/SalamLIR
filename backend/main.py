@@ -4788,6 +4788,45 @@ def mark_cst_job_running(connection: sqlite3.Connection, row: sqlite3.Row) -> sq
     return running_row
 
 
+CST_INTERRUPTED_JOB_NOTE = "Interrupted while running (API restarted or the request was cut off); CST did not confirm it. Retry the job."
+CST_STALE_RUNNING_AT_STARTUP_SECONDS = 120
+CST_STALE_RUNNING_DURING_PUSH_SECONDS = 15 * 60
+
+
+def recover_stale_running_cst_jobs(connection: sqlite3.Connection, older_than_seconds: int) -> int:
+    """Jobs left RUNNING by a push that never finished become FAILED, so they can be retried.
+
+    A job is marked RUNNING (and committed) before CST is called. If the API restarts or the push
+    request is cut off during that call, nothing finishes the job: it stayed RUNNING for good, a retry
+    was refused ('already running') and the subnet was kept out of new migration jobs. A single CST call
+    never takes this long, so an older RUNNING job is not running any more.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
+    rows = connection.execute("SELECT * FROM cst_sync_jobs WHERE status = 'RUNNING' AND updated_at < ?", (cutoff,)).fetchall()
+    if not rows:
+        return 0
+    timestamp = now_iso()
+    batches: set[str] = set()
+    for row in rows:
+        connection.execute("UPDATE cst_sync_jobs SET status = 'FAILED', last_error = ?, updated_at = ? WHERE id = ? AND status = 'RUNNING'", (CST_INTERRUPTED_JOB_NOTE, timestamp, str(row["id"])))
+        connection.execute("UPDATE cst_transaction_ledger SET last_status = 'FAILED' WHERE transaction_id = ? AND last_status = 'RUNNING'", (str(row["transaction_id"]),))
+        resource = connection.execute("SELECT source_entity_type, source_entity_id FROM ip_resources WHERE resource_uuid = ? AND cst_sync_status = 'RUNNING'", (str(row["resource_uuid"]),)).fetchone()
+        if resource is not None:
+            connection.execute("UPDATE ip_resources SET cst_sync_status = 'FAILED', action_flag = 'F', updated_at = ? WHERE resource_uuid = ?", (timestamp, str(row["resource_uuid"])))
+            if str(resource["source_entity_type"]) == "assignment":
+                connection.execute("UPDATE assignments SET cst_sync_status = 'FAILED', action_flag = 'F' WHERE id = ? AND cst_sync_status = 'RUNNING'", (str(resource["source_entity_id"]),))
+        batches.add(str(row["batch_id"]))
+    for batch_id in batches:
+        finalize_cst_sync_batch(connection, batch_id, [cst_job_from_row(item) for item in connection.execute("SELECT * FROM cst_sync_jobs WHERE batch_id = ?", (batch_id,)).fetchall()])
+    record_audit(
+        connection, "CST Interrupted Jobs Recovered", "cst_batch", ",".join(sorted(batches))[:2000],
+        json.dumps([{key: row[key] for key in ("id", "batch_id", "operation", "cidr", "transaction_id", "updated_at")} for row in rows]),
+        json.dumps({"jobs": len(rows), "batches": len(batches)}),
+    )
+    connection.commit()
+    return len(rows)
+
+
 def process_cst_job_sequentially(connection: sqlite3.Connection, row: sqlite3.Row, force_api_override: bool = False) -> CstSyncJob:
     running_row = mark_cst_job_running(connection, row)
     connection.commit()
@@ -5507,6 +5546,7 @@ def init_db() -> None:
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
         remove_not_required_cst_jobs(connection)
+        recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_AT_STARTUP_SECONDS)
         reconcile_cst_held_block_status(connection)
 
 
@@ -5769,7 +5809,8 @@ CST_TERMINATION_NOT_REQUIRED_NOTE = "Not required: termination keeps the CST rec
 CST_ALREADY_APPLIED_PREFIX = "Already applied in CST"
 # Only these NOT_REQUIRED jobs are taken out of batches: steps replaced by the termination rule, by a
 # newer migration batch, or already applied. Other NOT_REQUIRED history (e.g. private ranges) stays.
-CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX)
+CST_BATCH_DELETED_NOTE = "Removed: batch deleted from the CST Sync Monitor"
+CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE)
 
 
 def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: str = "") -> dict[str, int]:
@@ -9477,6 +9518,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
     send_payload_batch_size = 1
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             config = ensure_cst_config(connection)
             batch_size_limit = max(int(config.batch_size_limit or 500), 1)
             hourly_request_limit = max(int(config.hourly_request_limit or 1000), 1)
@@ -9582,10 +9624,72 @@ def retry_cst_job(job_id: str) -> CstSyncJob:
         raise HTTPException(status_code=409, detail="Another CST push is already running")
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             row = connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="CST job not found")
             return process_cst_job_sequentially(connection, row)
+    finally:
+        CST_PENDING_PUSH_LOCK.release()
+
+
+class CstBatchDeleteResult(BaseModel):
+    batch_id: str
+    removed_jobs: int = 0
+    kept_success_jobs: int = 0
+    batch_removed: bool = False
+    message: str = ""
+
+
+@app.delete("/cst/batches/{batch_id}", response_model=CstBatchDeleteResult)
+def delete_cst_batch(batch_id: str) -> CstBatchDeleteResult:
+    """Delete a CST batch from the monitor: every job CST never confirmed is removed (its subnet comes
+    back in Create Migration Job). Jobs CST confirmed (SUCCESS) are history of what CST holds and stay;
+    the batch itself is removed when none are left. Refused while a push runs or a job is running."""
+    if not CST_PENDING_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A CST push is running; delete the batch when it has finished")
+    try:
+        with connect() as connection:
+            if connection.execute("SELECT 1 FROM cst_sync_batches WHERE id = ?", (batch_id,)).fetchone() is None:
+                raise HTTPException(status_code=404, detail="CST batch not found")
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
+            jobs = connection.execute("SELECT * FROM cst_sync_jobs WHERE batch_id = ? ORDER BY sequence_no", (batch_id,)).fetchall()
+            if any(str(job["status"]) == "RUNNING" for job in jobs):
+                raise HTTPException(status_code=409, detail="A job of this batch is running; try again in a few minutes")
+            removable = [job for job in jobs if str(job["status"]) != "SUCCESS"]
+            kept = len(jobs) - len(removable)
+            timestamp = now_iso()
+            for job in removable:
+                # The job-removal path re-chains any remaining steps, keeps the audit trail and recounts.
+                connection.execute(
+                    "UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE id = ?",
+                    (f"{CST_BATCH_DELETED_NOTE} (was {job['status']}{': ' + str(job['last_error'])[:200] if job['last_error'] else ''})", timestamp, str(job["id"])),
+                )
+            removed = remove_not_required_cst_jobs(connection) if removable else {"jobs": 0}
+            for job in removable:
+                # Its subnet is no longer being synced by this job: back to "needs sync" unless another job has it.
+                if connection.execute(
+                    "SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED') LIMIT 1", (str(job["resource_uuid"]),)
+                ).fetchone() is None:
+                    connection.execute(
+                        "UPDATE ip_resources SET cst_sync_status = 'PENDING', updated_at = ? WHERE resource_uuid = ? AND cst_sync_status IN ('RUNNING', 'FAILED', 'BLOCKED')",
+                        (timestamp, str(job["resource_uuid"])),
+                    )
+                    connection.execute(
+                        "UPDATE assignments SET cst_sync_status = 'PENDING' WHERE id = (SELECT source_entity_id FROM ip_resources WHERE resource_uuid = ? AND source_entity_type = 'assignment') AND cst_sync_status IN ('RUNNING', 'FAILED', 'BLOCKED')",
+                        (str(job["resource_uuid"]),),
+                    )
+            if kept == 0 and connection.execute("SELECT 1 FROM cst_sync_batches WHERE id = ?", (batch_id,)).fetchone() is not None:
+                connection.execute("DELETE FROM cst_sync_batches WHERE id = ?", (batch_id,))
+            batch_removed = connection.execute("SELECT 1 FROM cst_sync_batches WHERE id = ?", (batch_id,)).fetchone() is None
+            message = (
+                f"Removed {removed['jobs']} job(s) CST never confirmed"
+                + (f"; kept {kept} successful job(s) as CST history" if kept else "")
+                + ("; batch deleted" if batch_removed else "")
+                + ". Their subnets appear again in Create Migration Job."
+            )
+            record_audit(connection, "CST Batch Deleted", "cst_batch", batch_id, "", json.dumps({"removedJobs": removed["jobs"], "keptSuccessJobs": kept, "batchRemoved": batch_removed}))
+            return CstBatchDeleteResult(batch_id=batch_id, removed_jobs=removed["jobs"], kept_success_jobs=kept, batch_removed=batch_removed, message=message)
     finally:
         CST_PENDING_PUSH_LOCK.release()
 
@@ -9596,6 +9700,7 @@ def retry_failed_cst_batch(batch_id: str) -> list[CstSyncJob]:
         raise HTTPException(status_code=409, detail="Another CST push is already running")
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             rows = connection.execute(
                 "SELECT * FROM cst_sync_jobs WHERE batch_id = ? AND status IN ('FAILED', 'BLOCKED', 'PENDING') ORDER BY sequence_no",
                 (batch_id,),

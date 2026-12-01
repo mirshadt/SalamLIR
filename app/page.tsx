@@ -103,6 +103,7 @@ import {
   SiebelLookupResponse,
   retryCstJob,
   retryFailedCstBatch,
+  deleteCstBatch,
   pushPendingCstJobs,
   removeAlreadyAppliedCstJobs,
   reviewCstMigrationJobs,
@@ -1427,6 +1428,17 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                   await retryCstJob(job.id);
                   setNotice({ title: "CST Job Retried", detail: `${job.id} was retried against the real CST API.` });
                 })}
+                onDeleteCstBatch={(batch) => run(async () => {
+                  const unsent = batch.total_jobs - batch.completed_jobs;
+                  if (!window.confirm(`Delete CST batch ${batch.id}?\n\nJobs CST never confirmed (about ${unsent} pending/failed) are removed and their subnets appear again in Create Migration Job. Jobs CST confirmed stay as history. CST is not called.`)) {
+                    return;
+                  }
+                  const result = await deleteCstBatch(batch.id);
+                  void cstSummaryQuery.refetch();
+                  void cstJobsQuery.refetch();
+                  void cstBatchesQuery.refetch();
+                  setNotice({ title: "CST Batch Deleted", detail: result.message });
+                })}
                 onRetryCstBatch={(batch) => run(async () => {
                   const jobs = await retryFailedCstBatch(batch.id);
                   void cstSummaryQuery.refetch();
@@ -2323,6 +2335,7 @@ type CstMonitorProps = {
   onRunCstDayMinusOne: () => void;
   onRetryCstJob: (job: CstSyncJob) => void;
   onRetryCstBatch: (batch: CstSyncBatch) => void;
+  onDeleteCstBatch: (batch: CstSyncBatch) => void;
   onPushPendingCstJobs: (limit: number) => void;
   onRemoveAppliedCstJobs: () => void;
   onToggleCstEnabled: (enabled: boolean) => void;
@@ -6129,7 +6142,15 @@ function CstIntegrationMonitor(props: CstMonitorProps) {
                       <TableCell className="max-w-[220px] truncate" title={batch.workflow_type}>{batch.workflow_type}</TableCell>
                       <TableCell><Badge variant={batch.status === "SUCCESS" ? "success" : batch.status === "FAILED" || batch.status === "BLOCKED" ? "danger" : "warning"}>{batch.status}</Badge></TableCell>
                       <TableCell>{batch.completed_jobs}/{batch.total_jobs}<span className="ml-1 text-xs text-muted-foreground">failed {batch.failed_jobs}</span></TableCell>
-                      <TableCell>{batch.failed_jobs > 0 || batch.blocked_jobs > 0 || batch.completed_jobs < batch.total_jobs ? <Button size="sm" variant="outline" onClick={() => retrySelectedBatch(batch)}>Retry Batch</Button> : null}</TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          {batch.failed_jobs > 0 || batch.blocked_jobs > 0 || batch.completed_jobs < batch.total_jobs ? <Button size="sm" variant="outline" onClick={() => retrySelectedBatch(batch)}>Retry Batch</Button> : null}
+                          <Button size="sm" variant="ghost" onClick={() => props.onDeleteCstBatch(batch)} title="Delete this batch (jobs CST confirmed are kept)">
+                            <Trash2 className="h-4 w-4" />
+                            Delete
+                          </Button>
+                        </div>
+                      </TableCell>
                     </TableRow>
                   ))}
                   {!filteredBatches.length ? <TableRow><TableCell colSpan={5} className="py-6 text-center text-muted-foreground">No CST batches match the filter.</TableCell></TableRow> : null}
