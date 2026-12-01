@@ -894,6 +894,25 @@ class CstPartialReassignmentTest(unittest.TestCase):
         retried = app.retry_cst_job(job.id)
         self.assertEqual(retried.status, "SUCCESS", retried.last_error)
 
+    def test_delete_batch_removes_unsent_jobs_and_keeps_cst_history(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+            other = app.cst_resource_from_network(ip_network("87.101.190.0/28"), app.stable_uuid("del", "0"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "d", "d").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+            app.upsert_resource_record(connection, other)
+            jobs = app.create_cst_sync_jobs(connection, [(held, "UPDATE"), (other, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True)
+            connection.execute("UPDATE cst_sync_jobs SET status = 'SUCCESS' WHERE id = ?", (jobs[0].id,))
+            stuck = app.create_cst_sync_jobs(connection, [(other, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True)[0]
+            connection.execute("UPDATE cst_sync_jobs SET status = 'RUNNING', updated_at = '2026-01-01T00:00:00+00:00' WHERE id = ?", (stuck.id,))
+        mixed = app.delete_cst_batch(jobs[0].batch_id)
+        self.assertEqual((mixed.removed_jobs, mixed.kept_success_jobs, mixed.batch_removed), (1, 1, False))
+        self.assertEqual(self.statuses(jobs[0].batch_id), [("UPDATE", "SUCCESS")], "confirmed job stays as CST history")
+        gone = app.delete_cst_batch(stuck.batch_id)  # a job stuck in RUNNING is recovered, then removed
+        self.assertTrue(gone.batch_removed, gone.message)
+        with app.connect() as connection:
+            self.assertIsNone(connection.execute("SELECT 1 FROM cst_sync_batches WHERE id = ?", (stuck.batch_id,)).fetchone())
+        with self.assertRaises(app.HTTPException):
+            app.delete_cst_batch("cst-batch-missing")
+
     def test_recent_running_job_is_left_alone(self):
         with app.connect() as connection:
             held = app.find_resource_by_cidr(connection, CONTAINER)
