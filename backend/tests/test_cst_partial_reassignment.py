@@ -876,6 +876,31 @@ class CstPartialReassignmentTest(unittest.TestCase):
             free = {row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))}
         self.assertIn("87.101.190.4/30", free, "rebuilt after the change")
 
+    def test_job_left_running_is_recovered_and_can_be_retried(self):
+        self.controlled_sync()
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+            changed = held.model_copy(update={"assignment_status_id": 2, "service_description": "Core link"})
+            job = app.create_cst_sync_jobs(connection, [(changed, "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)[0]
+            row = connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (job.id,)).fetchone()
+            app.mark_cst_job_running(connection, row)  # the push died here, before CST answered
+            connection.execute("UPDATE cst_sync_jobs SET updated_at = '2026-01-01T00:00:00+00:00' WHERE id = ?", (job.id,))
+            self.assertEqual(app.recover_stale_running_cst_jobs(connection, 60), 1)
+            self.assertEqual(app.recover_stale_running_cst_jobs(connection, 60), 0, "idempotent")
+            recovered = connection.execute("SELECT status, last_error FROM cst_sync_jobs WHERE id = ?", (job.id,)).fetchone()
+            block_status = connection.execute("SELECT cst_sync_status FROM ip_resources WHERE resource_uuid = ?", (held.resource_uuid,)).fetchone()[0]
+        self.assertEqual((recovered["status"], block_status), ("FAILED", "FAILED"))
+        self.assertIn("Interrupted", recovered["last_error"])
+        retried = app.retry_cst_job(job.id)
+        self.assertEqual(retried.status, "SUCCESS", retried.last_error)
+
+    def test_recent_running_job_is_left_alone(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+            job = app.create_cst_sync_jobs(connection, [(held, "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)[0]
+            app.mark_cst_job_running(connection, connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (job.id,)).fetchone())
+            self.assertEqual(app.recover_stale_running_cst_jobs(connection, 600), 0, "may still be waiting for CST")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()

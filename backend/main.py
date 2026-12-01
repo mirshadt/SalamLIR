@@ -4788,6 +4788,45 @@ def mark_cst_job_running(connection: sqlite3.Connection, row: sqlite3.Row) -> sq
     return running_row
 
 
+CST_INTERRUPTED_JOB_NOTE = "Interrupted while running (API restarted or the request was cut off); CST did not confirm it. Retry the job."
+CST_STALE_RUNNING_AT_STARTUP_SECONDS = 120
+CST_STALE_RUNNING_DURING_PUSH_SECONDS = 15 * 60
+
+
+def recover_stale_running_cst_jobs(connection: sqlite3.Connection, older_than_seconds: int) -> int:
+    """Jobs left RUNNING by a push that never finished become FAILED, so they can be retried.
+
+    A job is marked RUNNING (and committed) before CST is called. If the API restarts or the push
+    request is cut off during that call, nothing finishes the job: it stayed RUNNING for good, a retry
+    was refused ('already running') and the subnet was kept out of new migration jobs. A single CST call
+    never takes this long, so an older RUNNING job is not running any more.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
+    rows = connection.execute("SELECT * FROM cst_sync_jobs WHERE status = 'RUNNING' AND updated_at < ?", (cutoff,)).fetchall()
+    if not rows:
+        return 0
+    timestamp = now_iso()
+    batches: set[str] = set()
+    for row in rows:
+        connection.execute("UPDATE cst_sync_jobs SET status = 'FAILED', last_error = ?, updated_at = ? WHERE id = ? AND status = 'RUNNING'", (CST_INTERRUPTED_JOB_NOTE, timestamp, str(row["id"])))
+        connection.execute("UPDATE cst_transaction_ledger SET last_status = 'FAILED' WHERE transaction_id = ? AND last_status = 'RUNNING'", (str(row["transaction_id"]),))
+        resource = connection.execute("SELECT source_entity_type, source_entity_id FROM ip_resources WHERE resource_uuid = ? AND cst_sync_status = 'RUNNING'", (str(row["resource_uuid"]),)).fetchone()
+        if resource is not None:
+            connection.execute("UPDATE ip_resources SET cst_sync_status = 'FAILED', action_flag = 'F', updated_at = ? WHERE resource_uuid = ?", (timestamp, str(row["resource_uuid"])))
+            if str(resource["source_entity_type"]) == "assignment":
+                connection.execute("UPDATE assignments SET cst_sync_status = 'FAILED', action_flag = 'F' WHERE id = ? AND cst_sync_status = 'RUNNING'", (str(resource["source_entity_id"]),))
+        batches.add(str(row["batch_id"]))
+    for batch_id in batches:
+        finalize_cst_sync_batch(connection, batch_id, [cst_job_from_row(item) for item in connection.execute("SELECT * FROM cst_sync_jobs WHERE batch_id = ?", (batch_id,)).fetchall()])
+    record_audit(
+        connection, "CST Interrupted Jobs Recovered", "cst_batch", ",".join(sorted(batches))[:2000],
+        json.dumps([{key: row[key] for key in ("id", "batch_id", "operation", "cidr", "transaction_id", "updated_at")} for row in rows]),
+        json.dumps({"jobs": len(rows), "batches": len(batches)}),
+    )
+    connection.commit()
+    return len(rows)
+
+
 def process_cst_job_sequentially(connection: sqlite3.Connection, row: sqlite3.Row, force_api_override: bool = False) -> CstSyncJob:
     running_row = mark_cst_job_running(connection, row)
     connection.commit()
@@ -5507,6 +5546,7 @@ def init_db() -> None:
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
         remove_not_required_cst_jobs(connection)
+        recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_AT_STARTUP_SECONDS)
         reconcile_cst_held_block_status(connection)
 
 
@@ -9477,6 +9517,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
     send_payload_batch_size = 1
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             config = ensure_cst_config(connection)
             batch_size_limit = max(int(config.batch_size_limit or 500), 1)
             hourly_request_limit = max(int(config.hourly_request_limit or 1000), 1)
@@ -9582,6 +9623,7 @@ def retry_cst_job(job_id: str) -> CstSyncJob:
         raise HTTPException(status_code=409, detail="Another CST push is already running")
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             row = connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="CST job not found")
@@ -9596,6 +9638,7 @@ def retry_failed_cst_batch(batch_id: str) -> list[CstSyncJob]:
         raise HTTPException(status_code=409, detail="Another CST push is already running")
     try:
         with connect() as connection:
+            recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
             rows = connection.execute(
                 "SELECT * FROM cst_sync_jobs WHERE batch_id = ? AND status IN ('FAILED', 'BLOCKED', 'PENDING') ORDER BY sequence_no",
                 (batch_id,),
