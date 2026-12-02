@@ -5622,6 +5622,7 @@ def init_db() -> None:
         patch_pending_jobs_for_termination_policy(connection)
         remove_not_required_cst_jobs(connection)
         recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_AT_STARTUP_SECONDS)
+        reconcile_cst_ledger_status(connection)
         reconcile_cst_held_block_status(connection)
 
 
@@ -5888,6 +5889,45 @@ CST_BATCH_DELETED_NOTE = "Removed: batch deleted from the CST Sync Monitor"
 CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE)
 
 
+def reconcile_cst_ledger_status(connection: sqlite3.Connection) -> dict[str, int]:
+    """Transaction IDs left PENDING/RUNNING/FAILED/BLOCKED with no job behind them any more.
+
+    A job sets its Transaction ID's last status; when the job is removed (not required, already applied,
+    batch deleted) nothing set it back. Records CST confirmed (a successful SendLIR/UpdateLIR) go back to
+    SUCCESS; IDs CST never received become NOT_REQUIRED (kept, so an ID is never handed out twice; a later
+    SendLIR of the same subnet may still use it). IDs with a waiting or failed job are left alone.
+    """
+    rows = connection.execute(
+        """
+        SELECT l.transaction_id, l.cidr, l.last_status FROM cst_transaction_ledger l
+        WHERE l.retired_at = '' AND l.last_status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED')
+          AND NOT EXISTS (
+            SELECT 1 FROM cst_sync_jobs j
+            WHERE j.transaction_id = l.transaction_id AND j.status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED')
+          )
+        """
+    ).fetchall()
+    result = {"confirmed": 0, "neverSent": 0}
+    changed: list[dict[str, str]] = []
+    for row in rows:
+        success = connection.execute(
+            "SELECT batch_id FROM cst_sync_jobs WHERE transaction_id = ? AND operation IN ('SEND', 'UPDATE') AND status = 'SUCCESS' ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+            (str(row["transaction_id"]),),
+        ).fetchone()
+        if success is not None:
+            connection.execute("UPDATE cst_transaction_ledger SET last_status = 'SUCCESS', batch_id = ? WHERE transaction_id = ?", (str(success["batch_id"]), str(row["transaction_id"])))
+            result["confirmed"] += 1
+            new_status = "SUCCESS"
+        else:
+            connection.execute("UPDATE cst_transaction_ledger SET last_status = 'NOT_REQUIRED' WHERE transaction_id = ?", (str(row["transaction_id"]),))
+            result["neverSent"] += 1
+            new_status = "NOT_REQUIRED"
+        changed.append({"transactionId": str(row["transaction_id"]), "cidr": str(row["cidr"]), "from": str(row["last_status"]), "to": new_status})
+    if changed:
+        record_audit(connection, "CST Transaction Status Reconciled", "cst_transaction_ledger", "orphaned-status", json.dumps(changed)[:200000], json.dumps(result))
+    return result
+
+
 def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: str = "") -> dict[str, int]:
     """Take NOT_REQUIRED jobs out of their batches; they are never sent to CST.
 
@@ -5926,6 +5966,7 @@ def remove_not_required_cst_jobs(connection: sqlite3.Connection, keep_batch_id: 
         connection.execute("UPDATE cst_sync_batches SET total_jobs = ? WHERE id = ?", (len(remaining), batch_id))
         finalize_cst_sync_batch(connection, batch_id, remaining)
     result = {"jobs": len(rows), "batches": len(batches), "emptyBatches": empty}
+    reconcile_cst_ledger_status(connection)
     record_audit(
         connection,
         "CST Not Required Jobs Removed From Batches",
@@ -8061,13 +8102,17 @@ def cst_resource_existing_transaction_id(connection: sqlite3.Connection, resourc
         """
         SELECT transaction_id
         FROM cst_transaction_ledger
-        WHERE resource_uuid = ? OR cidr = ?
+        WHERE (resource_uuid = ? OR cidr = ?) AND retired_at = ''
         ORDER BY CASE WHEN resource_uuid = ? THEN 0 ELSE 1 END, first_used_at DESC
         LIMIT 1
         """,
         (resource.resource_uuid, resource.cidr, resource.resource_uuid),
     ).fetchone()
     transaction_id = str(row["transaction_id"] or "").strip() if row else str(resource.transaction_id or "").strip()
+    if transaction_id and connection.execute(
+        "SELECT 1 FROM cst_transaction_ledger WHERE transaction_id = ? AND retired_at != ''", (transaction_id,)
+    ).fetchone():
+        transaction_id = ""  # deleted in CST: a retired Transaction ID is never reused
     if transaction_id and is_uuid_text(transaction_id):
         return transaction_id
     if resource.source_entity_type == "pool" and is_uuid_text(resource.resource_uuid):
