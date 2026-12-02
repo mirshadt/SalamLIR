@@ -1018,6 +1018,24 @@ class CstPartialReassignmentTest(unittest.TestCase):
             app.mark_cst_job_running(connection, connection.execute("SELECT * FROM cst_sync_jobs WHERE id = ?", (job.id,)).fetchone())
             self.assertEqual(app.recover_stale_running_cst_jobs(connection, 600), 0, "may still be waiting for CST")
 
+    def test_cst_text_fields_are_cleaned(self):
+        with app.connect() as connection:
+            held = app.find_resource_by_cidr(connection, CONTAINER)
+        dirty = held.model_copy(update={
+            "assignment_status_id": 3, "description": "46?41'31.74\"\"E----------- 210",
+            "organization_name": "Lowe's \"Trading\"", "full_name": "Ali <Admin>", "service_description": "BDI???",
+        })
+        record = app.cst_payload_for_resource(dirty, "SEND", "tx", "c")["data"][0]
+        self.assertEqual(record["description"], "46 41 31 74 E 210", "description: letters, digits and spaces only")
+        self.assertEqual(app.cst_clean_description("Jeddah HQ ::: 21.576983, (Western) & Co."), "Jeddah HQ 21 576983 Western Co")
+        self.assertEqual(app.cst_clean_description("مكتب - الرياض #2"), "مكتب الرياض 2")
+        self.assertEqual(record["organizationName"], "Lowe s Trading")
+        self.assertEqual(record["contact"]["fullName"], "Ali Admin")
+        self.assertEqual(record["serviceDescription"], "BDI")
+        self.assertEqual(app.cst_clean_text("شركة الاتصالات - الرياض"), "شركة الاتصالات - الرياض")
+        sent_before = {"data": [{"assignmentStatusId": 3, "organizationName": "Lowe's \"Trading\""}]}
+        self.assertEqual(app.cst_sync_fingerprint(sent_before), app.cst_sync_fingerprint({"data": [record]}), "no UpdateLIR just for cleaning")
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()

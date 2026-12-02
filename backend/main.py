@@ -2951,7 +2951,7 @@ def cst_date_value(value: str, default: str = "") -> str:
 
 
 def cst_payload_service_description(resource: ResourceRecord, assignment_status_id: int) -> str:
-    value = str(resource.service_description or resource.description or "").strip()
+    value = cst_clean_text(resource.service_description or resource.description or "")
     if value:
         return value
     if assignment_status_id == 2:
@@ -2970,8 +2970,33 @@ def cst_payload_email(value: object, require_default: bool = False) -> str:
     return CST_FALLBACK_EMAIL if require_default else ""
 
 
+CST_TEXT_ALLOWED_PUNCTUATION = set(".,-_/()&:#+@")
+
+
+def cst_clean_text(value: object) -> str:
+    """Free text CST accepts: letters (any script, Arabic included), digits, spaces and . , - _ / ( ) & : # + @.
+
+    Other characters (? ' " ; < > | ` ~ ! $ % ^ * = [ ] { } \\, control characters, symbols such as
+    degree or minute marks from copied coordinates) are replaced by a space; runs of the same punctuation
+    (-----------) and of spaces collapse to one; leading and trailing punctuation is trimmed.
+    E.g. 46?41'31.74""E----------- 210  ->  46 41 31.74 E- 210
+    """
+    text = str(value if value is not None else "")
+    cleaned = "".join(char if (char.isalnum() or char in CST_TEXT_ALLOWED_PUNCTUATION) else " " for char in text)
+    cleaned = re.sub(r"([.,\-_/()&:#+@])\1+", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.strip(".,-_/:#+@ ").strip()
+
+
+def cst_clean_description(value: object) -> str:
+    """The CST description carries no special characters at all: only letters (any script, Arabic
+    included), digits and single spaces. E.g. 46?41'31.74""E----------- 210  ->  46 41 31 74 E 210"""
+    text = "".join(char if char.isalnum() else " " for char in str(value if value is not None else ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def cst_payload_full_name(resource: ResourceRecord, require_default: bool = False) -> str:
-    value = str(resource.full_name or getattr(resource, "contact_name", "") or "").strip()
+    value = cst_clean_text(resource.full_name or getattr(resource, "contact_name", "") or "")
     if value:
         return value
     return CST_FALLBACK_FULL_NAME if require_default else ""
@@ -3001,11 +3026,11 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
                 "serviceProviderId": cst_int_value(service_provider_id, cst_int_value(DEFAULT_SERVICE_PROVIDER_ID, 1)),
                 "data": [record],
             }
-        organization_name = (resource.organization_name or resource.customer_name or "").strip() or (CST_FALLBACK_ORGANIZATION_NAME if business_like else "")
+        organization_name = cst_clean_text(resource.organization_name or resource.customer_name or "") or (CST_FALLBACK_ORGANIZATION_NAME if business_like else "")
         optional_text_fields = {
             "organizationName": organization_name,
             "organizationId": resource.organization_id,
-            "description": resource.description,
+            "description": cst_clean_description(resource.description),
         }
         for key, value in optional_text_fields.items():
             if str(value or "").strip():
@@ -8587,7 +8612,8 @@ def cst_sync_fingerprint(payload: object) -> tuple[str, ...]:
     values = []
     for key in CST_SYNC_FINGERPRINT_KEYS:
         value = cst_status_from_payload_value(payload, key)
-        values.append(str(value if value is not None else "").strip().casefold())
+        # Cleaned like the payload text, so a name CST received before cleaning existed compares equal.
+        values.append(cst_clean_text(value).casefold())
     return tuple(values)
 
 
