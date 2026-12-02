@@ -8104,7 +8104,7 @@ def cst_assignment_review_where(request: CstMigrationReviewRequest) -> tuple[str
     ]
     params: list[object] = []
     if not request.include_existing_transactions:
-        filters.append("r.resource_uuid NOT IN (SELECT resource_uuid FROM cst_transaction_ledger WHERE retired_at = '')")
+        filters.append(CST_NOT_HELD_BY_CST_SQL)
 
     search = str(request.search or "").strip().lower()
     if search:
@@ -8259,7 +8259,7 @@ def cst_assignment_review_items_for_ids(connection: sqlite3.Connection, review_i
           AND r.ip_type = 'PUBLIC'
           AND r.status != 'RETIRED'
           AND r.assignment_status_id IN (2, 3, 4)
-          AND r.resource_uuid NOT IN (SELECT resource_uuid FROM cst_transaction_ledger WHERE retired_at = '')
+          AND {CST_NOT_HELD_BY_CST_SQL}
           AND COALESCE(a.migration_conflict_status, '') IN ('', 'ACCEPTED')
           AND NOT EXISTS (
             SELECT 1
@@ -8309,6 +8309,18 @@ def cst_migration_review_items(connection: sqlite3.Connection, request: CstMigra
             items.append(item)
     return items
 
+# The subnet (alias r) has no record CST actually holds: none confirmed by a successful SendLIR/UpdateLIR.
+# A Transaction ID whose SendLIR failed, or whose batch was deleted, was never accepted by CST, so the
+# subnet comes back in Create Migration Job for a fresh batch (reusing that Transaction ID).
+CST_NOT_HELD_BY_CST_SQL = """r.resource_uuid NOT IN (
+    SELECT l.resource_uuid FROM cst_transaction_ledger l
+    WHERE l.retired_at = ''
+      AND (l.last_status = 'SUCCESS' OR EXISTS (
+        SELECT 1 FROM cst_sync_jobs j WHERE j.transaction_id = l.transaction_id
+          AND j.operation IN ('SEND', 'UPDATE') AND j.status = 'SUCCESS'))
+)"""
+
+
 def cst_migration_resource_rows(connection: sqlite3.Connection, payload: CstManualMigrationRequest) -> tuple[list[ResourceRecord], int]:
     sync_allocated_pool_resources(connection)
     materialize_bulk_unassigned_fragments(connection)
@@ -8338,7 +8350,7 @@ def cst_migration_resource_rows(connection: sqlite3.Connection, payload: CstManu
     elif resource_scope == "unassigned":
         filters.append("r.assignment_status_id = 1")
     if not payload.include_existing_transactions:
-        filters.append("r.resource_uuid NOT IN (SELECT resource_uuid FROM cst_transaction_ledger WHERE retired_at = '')")
+        filters.append(CST_NOT_HELD_BY_CST_SQL)
     filters.append("(r.source_entity_type != 'assignment' OR COALESCE(a.migration_conflict_status, '') IN ('', 'ACCEPTED'))")
     if payload.only_cst_ready:
         filters.append("(r.source_entity_type != 'assignment' OR COALESCE(a.cst_sync_ready, 0) = 1)")
@@ -9476,12 +9488,12 @@ def bootstrap_current_cst_resources() -> list[CstSyncJob]:
         resources = [
             resource_from_row(row)
             for row in connection.execute(
-                """
-                SELECT * FROM ip_resources
-                WHERE ip_type = 'PUBLIC'
-                  AND status != 'RETIRED'
-                  AND resource_uuid NOT IN (SELECT resource_uuid FROM cst_transaction_ledger WHERE retired_at = '')
-                ORDER BY prefix, cidr
+                f"""
+                SELECT * FROM ip_resources r
+                WHERE r.ip_type = 'PUBLIC'
+                  AND r.status != 'RETIRED'
+                  AND {CST_NOT_HELD_BY_CST_SQL}
+                ORDER BY r.prefix, r.cidr
                 """
             ).fetchall()
         ]
