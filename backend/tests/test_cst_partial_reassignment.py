@@ -937,6 +937,80 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(sorted((op, cidr) for op, cidr, *_ in self.calls), [("SEND", "87.101.190.0/30"), ("UPDATE", CONTAINER)])
         self.assertEqual(next(tx for op, cidr, tx, _s in self.calls if cidr == "87.101.190.0/30"), failed_send_tx, "the unconfirmed Transaction ID is reused")
 
+    def free_blocks(self, below: int = 64) -> list[str]:
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            rows = connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ?", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,)).fetchall()
+        nets = sorted(ip_network(row[0]) for row in rows)
+        return [str(n) for n in nets if str(n).startswith("87.101.190.") and int(n.network_address) - int(ip_network(ROOT).network_address) < below]
+
+    def test_released_subnet_not_in_cst_stays_its_own_block(self):
+        self.controlled_sync()
+        self.load_assignment("87.101.190.0/30", 4, "Neighbour")
+        self.load_assignment("87.101.190.8/30", 4, "Leaving")
+        app.process_assignment_release_bulk("cidr,reason\n87.101.190.8/30,Contract ended")
+        self.assertIn("87.101.190.8/30", self.free_blocks(), "kept as its own unassigned block")
+        self.assertNotIn("87.101.190.8/29", self.free_blocks(), "never merged with the free neighbour")
+        with app.connect() as connection:
+            block = app.find_resource_by_cidr(connection, "87.101.190.8/30")
+        self.assertEqual((block.source_entity_type, block.source_entity_id[:9], block.assignment_status_id), (app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "released:", 1))
+
+    def test_new_customer_on_same_cidr_replaces_released_block(self):
+        self.controlled_sync()
+        self.load_assignment("87.101.190.8/30", 4, "Leaving")
+        app.process_assignment_release_bulk("cidr,reason\n87.101.190.8/30,Contract ended")
+        self.load_assignment("87.101.190.8/30", 4, "New Customer")
+        self.assertNotIn("87.101.190.8/30", self.free_blocks())
+        with app.connect() as connection:
+            rows = connection.execute("SELECT source_entity_type FROM ip_resources WHERE cidr = '87.101.190.8/30'").fetchall()
+        self.assertEqual([row[0] for row in rows], ["assignment"], "one record: the new assignment")
+
+    def test_block_of_deleted_cst_record_is_deleted_locally_and_merges(self):
+        self.load_assignment("87.101.190.0/30", 4, "Neighbour")
+        self.individual_assignment("87.101.190.40/29", 8, "Leaving")
+        tx = next(t for op, c, t, _ in self.calls if c == "87.101.190.40/29")
+        app.process_assignment_release_bulk("cidr,reason\n87.101.190.40/29,end")
+        self.assertIn("87.101.190.40/29", self.free_blocks(), "released: own block while CST holds the record")
+        with app.connect() as connection:  # CST record deleted (e.g. by a reshape), Transaction ID retired
+            connection.execute("UPDATE cst_transaction_ledger SET retired_at = '2026-12-02T00:00:00+00:00', retired_reason = 'test' WHERE transaction_id = ?", (tx,))
+        free = self.free_blocks()
+        self.assertNotIn("87.101.190.40/29", free, "deleted locally like in CST")
+        self.assertIn("87.101.190.32/27", free, "its space merged with the neighbouring free space")
+        with app.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM ip_resources WHERE transaction_id = ?", (tx,)).fetchone()[0], 0, "retired Transaction ID not reused")
+
+    def test_partial_reassignment_deletes_old_record_locally_as_in_cst(self):
+        self.individual_assignment("87.101.190.40/29", 8, "Leaving")
+        old_tx = next(t for op, c, t, _ in self.calls if c == "87.101.190.40/29")
+        self.controlled_sync()
+        app.process_assignment_release_bulk("cidr,reason\n87.101.190.40/29,end")
+        self.load_assignment("87.101.190.40/30", 4, "New Customer")
+        job = self.migration_job()
+        with app.connect() as connection:
+            app.process_cst_batch_pending_jobs(connection, job.batch_id)
+        steps = [(op, cidr) for op, cidr, *_ in self.calls if cidr in {"87.101.190.40/29", "87.101.190.40/30", "87.101.190.44/30"}]
+        self.assertEqual(steps[-3:], [("DELETE", "87.101.190.40/29"), ("SEND", "87.101.190.40/30"), ("SEND", "87.101.190.44/30")])
+        self.assertTrue(self.ledger(old_tx)["retired_at"])
+        self.assertNotIn("87.101.190.40/29", self.free_blocks())
+        with app.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM ip_resources WHERE transaction_id = ?", (old_tx,)).fetchone()[0], 0, "deleted Transaction ID is on no local record")
+            rest = app.find_resource_by_cidr(connection, "87.101.190.44/30")
+        self.assertNotEqual(rest.transaction_id, old_tx, "the remaining portion has its own new record")
+
+    def test_released_block_is_replaced_or_recut_by_a_new_assignment(self):
+        self.controlled_sync()
+        self.load_assignment("87.101.190.0/30", 4, "Neighbour")
+        self.load_assignment("87.101.190.8/29", 8, "Leaving")
+        app.process_assignment_release_bulk("cidr,reason\n87.101.190.8/29,Contract ended")
+        self.assertIn("87.101.190.8/29", self.free_blocks())
+        self.load_assignment("87.101.190.8/30", 4, "New Customer")  # takes half of the released block
+        free = self.free_blocks()
+        self.assertNotIn("87.101.190.8/29", free, "re-cut around the new assignment")
+        self.assertIn("87.101.190.12/30", free)
+        with app.connect() as connection:
+            overlapping = [row[0] for row in connection.execute("SELECT cidr FROM ip_resources WHERE source_entity_type = ? AND cidr LIKE '87.101.190.8/%'", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,))]
+        self.assertEqual(overlapping, [], "no free block left on top of the new assignment")
+
     def test_recent_running_job_is_left_alone(self):
         with app.connect() as connection:
             held = app.find_resource_by_cidr(connection, CONTAINER)
