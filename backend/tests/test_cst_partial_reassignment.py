@@ -913,6 +913,30 @@ class CstPartialReassignmentTest(unittest.TestCase):
         with self.assertRaises(app.HTTPException):
             app.delete_cst_batch("cst-batch-missing")
 
+    def test_failed_jobs_of_deleted_batch_come_back_for_a_fresh_batch(self):
+        self.controlled_sync()
+        self.load_assignment("87.101.190.0/30", 4, "New Send Customer")  # SendLIR
+        self.load_assignment(CONTAINER, 16, "Reassigned Customer")       # same CIDR as the CST record: UpdateLIR
+        first = self.migration_job()
+        self.reject.update({("SEND", "87.101.190.0/30"), ("UPDATE", CONTAINER)})
+        with app.connect() as connection:
+            app.process_cst_batch_pending_jobs(connection, first.batch_id)
+        failed_send_tx = next(job.transaction_id for job in self.batch_jobs(first.batch_id) if job.cidr == "87.101.190.0/30")
+        app.delete_cst_batch(first.batch_id)
+        for scope in ("all", "assigned"):
+            self.assertEqual(
+                sorted(item.cidr for item in self.review(scope) if item.cidr in {"87.101.190.0/30", CONTAINER}),
+                ["87.101.190.0/30", CONTAINER], f"both come back in the {scope} review",
+            )
+        self.reject.clear()
+        self.calls.clear()
+        items = [item for item in self.review("assigned") if item.cidr in {"87.101.190.0/30", CONTAINER}]
+        fresh = self.create_from_review([item.review_id for item in items], "assigned")
+        with app.connect() as connection:
+            app.process_cst_batch_pending_jobs(connection, fresh.batch_id)
+        self.assertEqual(sorted((op, cidr) for op, cidr, *_ in self.calls), [("SEND", "87.101.190.0/30"), ("UPDATE", CONTAINER)])
+        self.assertEqual(next(tx for op, cidr, tx, _s in self.calls if cidr == "87.101.190.0/30"), failed_send_tx, "the unconfirmed Transaction ID is reused")
+
     def test_recent_running_job_is_left_alone(self):
         with app.connect() as connection:
             held = app.find_resource_by_cidr(connection, CONTAINER)
