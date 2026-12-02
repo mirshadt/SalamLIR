@@ -2988,6 +2988,13 @@ def cst_clean_text(value: object) -> str:
     return cleaned.strip(".,-_/:#+@ ").strip()
 
 
+def cst_clean_description(value: object) -> str:
+    """The CST description carries no special characters at all: only letters (any script, Arabic
+    included), digits and single spaces. E.g. 46?41'31.74""E----------- 210  ->  46 41 31 74 E 210"""
+    text = "".join(char if char.isalnum() else " " for char in str(value if value is not None else ""))
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def cst_payload_full_name(resource: ResourceRecord, require_default: bool = False) -> str:
     value = cst_clean_text(resource.full_name or getattr(resource, "contact_name", "") or "")
     if value:
@@ -3023,7 +3030,7 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
         optional_text_fields = {
             "organizationName": organization_name,
             "organizationId": resource.organization_id,
-            "description": cst_clean_text(resource.description),
+            "description": cst_clean_description(resource.description),
         }
         for key, value in optional_text_fields.items():
             if str(value or "").strip():

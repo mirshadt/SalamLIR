@@ -1026,7 +1026,9 @@ class CstPartialReassignmentTest(unittest.TestCase):
             "organization_name": "Lowe's \"Trading\"", "full_name": "Ali <Admin>", "service_description": "BDI???",
         })
         record = app.cst_payload_for_resource(dirty, "SEND", "tx", "c")["data"][0]
-        self.assertEqual(record["description"], "46 41 31.74 E- 210")
+        self.assertEqual(record["description"], "46 41 31 74 E 210", "description: letters, digits and spaces only")
+        self.assertEqual(app.cst_clean_description("Jeddah HQ ::: 21.576983, (Western) & Co."), "Jeddah HQ 21 576983 Western Co")
+        self.assertEqual(app.cst_clean_description("مكتب - الرياض #2"), "مكتب الرياض 2")
         self.assertEqual(record["organizationName"], "Lowe s Trading")
         self.assertEqual(record["contact"]["fullName"], "Ali Admin")
         self.assertEqual(record["serviceDescription"], "BDI")
