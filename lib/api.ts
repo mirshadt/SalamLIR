@@ -305,7 +305,14 @@ export type BulkBatch = {
   error_summary: string;
   result_json: string;
   created_by: string;
+  parent_batch_id?: string;
+  resubmittable_rows?: number;
 };
+
+export async function resubmitFailedBulkRows(batchId: string) {
+  const { data } = await api.post<BulkBatch>(`/bulk/batches/${batchId}/resubmit-failed`);
+  return data;
+}
 
 export type RipeConfig = {
   base_url: string;

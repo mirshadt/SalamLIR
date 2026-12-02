@@ -168,6 +168,8 @@ Upload the filled sheet directly on that card: it is converted to the CST import
 
 Mapping: `Order Number` becomes `serviceId`; `Status` "Reserved" is loaded as assignmentStatusId 3 (Business); `CustomerType` GOV maps to customerTypeId 1, otherwise 2. CST requires a valid 10-digit `CR Number` or `Unified Number`; without one the row imports but is not ready for CST sync. Missing contact fields fall back to placeholders (`Business Contact`, `0000000000`, `NA@NA.com`).
 
+**Resubmitting failed rows.** Each bulk batch (assignment import, pool import, Bulk Release) keeps its uploaded file. When rows failed, Bulk Transaction History shows **Resubmit Failed (n)**: after fixing the cause (missing pool, data, CST readiness), it runs only the failed rows again as a new batch, with the original columns and options, linked to the first batch ("Resubmission of ..."). API: `POST /bulk/batches/{id}/resubmit-failed`. Batches loaded before this feature have no stored file and must be reloaded from a file.
+
 ### 8.2.2 Deleted Assignments Report
 
 **Reporting > Deleted Assignments Report** lists every assignment that was deleted, from the `deleted_assignments` audit table (API: `GET /reports/deleted-assignments?date_from=&date_to=&search=`). One row per assignment:

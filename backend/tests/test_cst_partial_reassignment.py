@@ -1057,6 +1057,28 @@ class CstPartialReassignmentTest(unittest.TestCase):
             again = app.cst_resource_from_network(ip_network("87.101.190.64/27"), app.stable_uuid("again", "64"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "a", "a").model_copy(update={"transaction_id": tx})
             self.assertNotEqual(app.cst_resource_existing_transaction_id(connection, again), tx)
 
+    def test_failed_bulk_rows_can_be_resubmitted_without_a_new_file(self):
+        from fastapi import BackgroundTasks
+        csv_text = "\n".join([HEADER, business_row("87.101.190.0/30", 4, "Good One", "S1"), business_row("10.99.0.0/30", 4, "No Pool Yet", "S2"), business_row("87.101.190.8/30", 4, "Good Two", "S3")])
+        first = app.create_bulk_batch("ASSIGNMENT_IMPORT", app.BulkCsvRequest(csv_text=csv_text, file_name="load.csv"))
+        app.run_bulk_batch(first.id, "ASSIGNMENT_IMPORT", csv_text)
+        listed = next(batch for batch in app.list_bulk_batches() if batch.id == first.id)
+        self.assertEqual((listed.success_count, listed.failure_count, listed.resubmittable_rows), (2, 1, 1))
+        with app.connect() as connection:  # fix the cause: add the missing pool
+            pool = app.pool_from_network(ip_network("10.99.0.0/24"), "Fix", "Central")
+            app.insert_pool(connection, pool)
+            app.sync_pool_resource(connection, pool)
+        tasks = BackgroundTasks()
+        again = app.resubmit_failed_bulk_rows(first.id, tasks)
+        self.assertEqual((again.parent_batch_id, again.total_rows, again.file_name), (first.id, 1, f"load.csv (failed rows of {first.id})"))
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        done = app.get_bulk_batch(again.id)
+        self.assertEqual((done.success_count, done.failure_count, done.resubmittable_rows), (1, 0, 0), done.error_summary)
+        self.assertEqual(len([a for a in app.list_assignments_from_db() if a.cidr == "10.99.0.0/30"]), 1)
+        with self.assertRaises(app.HTTPException):
+            app.resubmit_failed_bulk_rows(again.id, BackgroundTasks())  # nothing failed
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
