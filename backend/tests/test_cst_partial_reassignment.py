@@ -1036,6 +1036,27 @@ class CstPartialReassignmentTest(unittest.TestCase):
         sent_before = {"data": [{"assignmentStatusId": 3, "organizationName": "Lowe's \"Trading\""}]}
         self.assertEqual(app.cst_sync_fingerprint(sent_before), app.cst_sync_fingerprint({"data": [record]}), "no UpdateLIR just for cleaning")
 
+    def test_orphaned_pending_transaction_status_is_cleared(self):
+        tx, record = self.old_style_release("87.101.190.64/27", 32)  # CST holds it (successful SendLIR)
+        fresh = app.cst_resource_from_network(ip_network("87.101.190.0/28"), app.stable_uuid("orphan", "0"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "o", "o").model_copy(update={"root_pool_uuid": self.root.resource_uuid})
+        with app.connect() as connection:
+            app.upsert_resource_record(connection, fresh)
+            jobs = app.create_cst_sync_jobs(connection, [(record, "UPDATE"), (record, "DELETE"), (fresh, "SEND")], app.CST_RELEASE_WORKFLOW, queue_only=True)
+            never_sent_tx = jobs[2].transaction_id
+            for job in jobs:  # all removed as not required, leaving the ledger statuses behind
+                connection.execute("UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ? WHERE id = ?", (app.CST_TERMINATION_NOT_REQUIRED_NOTE, job.id))
+            connection.execute("UPDATE cst_transaction_ledger SET last_status = 'PENDING' WHERE transaction_id IN (?, ?)", (tx, never_sent_tx))
+            app.remove_not_required_cst_jobs(connection)
+        self.assertEqual(self.ledger(tx)["last_status"], "SUCCESS", "a record CST holds is SUCCESS again")
+        self.assertEqual(self.ledger(never_sent_tx)["last_status"], "NOT_REQUIRED", "an ID CST never received is not pending")
+
+    def test_retired_transaction_id_is_never_reused(self):
+        tx, record = self.old_style_release("87.101.190.64/27", 32)
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_transaction_ledger SET retired_at = '2026-12-01T00:00:00+00:00' WHERE transaction_id = ?", (tx,))
+            again = app.cst_resource_from_network(ip_network("87.101.190.64/27"), app.stable_uuid("again", "64"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "a", "a").model_copy(update={"transaction_id": tx})
+            self.assertNotEqual(app.cst_resource_existing_transaction_id(connection, again), tx)
+
     def test_patch_leaves_partial_reassignment_alone(self):
         self.load_assignment()
         result = self.migration_job()
