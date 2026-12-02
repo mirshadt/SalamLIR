@@ -3582,7 +3582,31 @@ def materialize_bulk_unassigned_fragments(connection: sqlite3.Connection) -> tup
     return result
 
 
+def drop_free_blocks_of_deleted_cst_records(connection: sqlite3.Connection) -> int:
+    """A free block whose CST record was deleted (DeleteLIR succeeded, Transaction ID retired) is
+    deleted locally too, like in CST: its Transaction ID is never reused and its space becomes ordinary
+    free space again, merged with neighbouring free space where possible."""
+    rows = connection.execute(
+        """
+        SELECT r.resource_uuid, r.cidr, r.transaction_id FROM ip_resources r
+        JOIN cst_transaction_ledger l ON l.transaction_id = r.transaction_id
+        WHERE r.source_entity_type = ? AND r.transaction_id != '' AND l.retired_at != ''
+        """,
+        (BULK_UNASSIGNED_FRAGMENT_SOURCE,),
+    ).fetchall()
+    for row in rows:
+        connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (str(row["resource_uuid"]),))
+        connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (str(row["resource_uuid"]),))
+    if rows:
+        record_audit(
+            connection, "Free Blocks Of Deleted CST Records Removed", "bulk_migration_inventory", "cst-deleted-records", "",
+            json.dumps([{"cidr": str(row["cidr"]), "transactionId": str(row["transaction_id"])} for row in rows]),
+        )
+    return len(rows)
+
+
 def materialize_bulk_unassigned_fragments_now(connection: sqlite3.Connection) -> tuple[int, int]:
+    drop_free_blocks_of_deleted_cst_records(connection)
     roots = top_level_public_pool_resources(connection)
     active_assignment_networks = active_public_assignment_networks_all(connection)
     # Free blocks CST already holds stay exactly as they are (no merge, so no DeleteLIR is needed);
