@@ -3588,6 +3588,24 @@ def materialize_bulk_unassigned_fragments_now(connection: sqlite3.Connection) ->
     # Free blocks CST already holds stay exactly as they are (no merge, so no DeleteLIR is needed);
     # only the rest of the free space is split into new blocks.
     held_blocks = cst_held_free_blocks(connection, active_assignment_networks)
+    # Released subnets (terminated assignments) stay as their own unassigned blocks, like CST keeps the
+    # record: they are never merged with neighbouring free space. One a new assignment overlaps is re-cut.
+    held_uuids = {str(row["resource_uuid"]) for _network, row in held_blocks}
+    released_blocks: list[tuple[IPv4Network, ResourceRecord]] = []
+    for row in connection.execute(
+        "SELECT * FROM ip_resources WHERE source_entity_type = ? AND source_entity_id LIKE 'released:%' AND status != 'RETIRED'",
+        (BULK_UNASSIGNED_FRAGMENT_SOURCE,),
+    ).fetchall():
+        block = resource_from_row(row)
+        try:
+            network = normalize_network(block.cidr)
+        except HTTPException:
+            continue
+        if block.resource_uuid in held_uuids or any(network.overlaps(assigned) for assigned in active_assignment_networks):
+            continue
+        if any(network.overlaps(held_network) for held_network, _row in held_blocks):
+            continue
+        released_blocks.append((network, block))
     existing_by_cidr: dict[str, list[ResourceRecord]] = {}
     for row in connection.execute("SELECT * FROM ip_resources").fetchall():
         resource = resource_from_row(row)
@@ -3606,7 +3624,15 @@ def materialize_bulk_unassigned_fragments_now(connection: sqlite3.Connection) ->
             block = adopt_cst_held_free_block(connection, network, row, root)
             desired[block.resource_uuid] = block
             existing_fragment_uuids.add(block.resource_uuid)
-        assigned_networks = [network for network in active_assignment_networks if network.subnet_of(root_network)] + [network for network, _row in held_in_root]
+        released_in_root = [(network, block) for network, block in released_blocks if network.subnet_of(root_network) and network != root_network]
+        for _network, block in released_in_root:
+            desired[block.resource_uuid] = block
+            existing_fragment_uuids.add(block.resource_uuid)
+        assigned_networks = (
+            [network for network in active_assignment_networks if network.subnet_of(root_network)]
+            + [network for network, _row in held_in_root]
+            + [network for network, _block in released_in_root]
+        )
         if not assigned_networks:
             continue
         for fragment in subtract_allocated_networks(root_network, assigned_networks):
@@ -11406,7 +11432,7 @@ def unassign_assignment_record(connection: sqlite3.Connection, assignment: Assig
         audit_new_value = f"Released locally; CST UpdateLIR to Unassigned of Transaction ID {transaction_id} waits for a migration job (auto-execute is off)"
         cst_action = "Pending: UpdateLIR to Unassigned in Create Migration Job"
     else:
-        audit_new_value = "Released; subnet returned to the free pool (not held in CST)"
+        audit_new_value = "Released; subnet kept as its own unassigned block (not held in CST yet)"
         cst_action = "Not held in CST"
 
     record_deleted_assignment(
@@ -11424,11 +11450,13 @@ def unassign_assignment_record(connection: sqlite3.Connection, assignment: Assig
     if resource:
         archive_ip_resource(connection, resource.resource_uuid, "ASSIGNMENT_RELEASED_CST_UNASSIGNED" if in_cst else "ASSIGNMENT_RELEASED")
         connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (resource.resource_uuid,))
-        if in_cst:
+        if retired and not in_cst:
+            connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (resource.resource_uuid,))
+        else:
+            # Like CST (UpdateLIR to Unassigned, never DeleteLIR): the subnet stays as its own unassigned
+            # block, same resource UUID and CIDR, never merged with neighbouring free space.
             current = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (resource.resource_uuid,)).fetchone()
             upsert_resource_record(connection, released_free_block(resource_from_row(current) if current else resource, assignment, cst_sync_status))
-        else:
-            connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (resource.resource_uuid,))
     if materialize:
         materialize_bulk_unassigned_fragments(connection)
     record_audit(connection, "Retired Resource Deletion" if retired else "Subnet Release", "assignment", assignment_id, assignment.model_dump_json(), audit_new_value)
