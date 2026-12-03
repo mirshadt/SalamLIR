@@ -64,6 +64,7 @@ import {
   getRegistryCoverageAssignments,
   getAuditEvents,
   getBulkBatches,
+  resubmitFailedBulkRows,
   getConflicts,
   acceptConflictAssignment,
   rejectConflictAssignment,
@@ -1855,6 +1856,15 @@ ${errorMessage(error)}`
                 assignmentAllowConflicts={bulkAssignmentAllowConflicts}
                 batches={bulkBatches}
                 isRefreshing={bulkBatchesQuery.isFetching}
+                onResubmitFailed={(batch) => run(async () => {
+                  const rows = batch.resubmittable_rows ?? 0;
+                  if (!window.confirm(`Resubmit the ${rows} failed row(s) of ${batch.id}?\n\nThey run again as a new batch from the stored file (same columns and options). Fix the cause of the failures first.`)) {
+                    return;
+                  }
+                  const data = await resubmitFailedBulkRows(batch.id);
+                  setNotice({ title: "Failed rows resubmitted", detail: `${data.id} is processing ${data.total_rows} row(s) from ${batch.id}. Track status in Bulk Transaction History.` });
+                  void bulkBatchesQuery.refetch();
+                })}
                 onPoolCsv={setBulkPoolCsv}
                 onAssignmentCsv={setBulkAssignmentCsv}
                 onPoolFileName={setBulkPoolFileName}
@@ -4106,6 +4116,7 @@ function BulkOperations(props: {
   onReleaseCsv: (value: string) => void;
   onReleaseFileName: (value: string) => void;
   onReleaseAssignments: (dryRun: boolean) => void;
+  onResubmitFailed: (batch: BulkBatch) => void;
 }) {
   function loadCsv(file: File | undefined, onLoad: (value: string) => void, onFileName: (value: string) => void, normalize?: (value: string) => string) {
     if (!file) {
@@ -4305,10 +4316,19 @@ function BulkOperations(props: {
                     <TableCell>{batch.failure_count}</TableCell>
                     <TableCell>{formatDateTime(batch.started_at)}</TableCell>
                     <TableCell>{formatDuration(batch.duration_ms)}</TableCell>
-                    <TableCell>{batch.file_name || "CSV payload"}</TableCell>
+                    <TableCell>
+                      {batch.file_name || "CSV payload"}
+                      {batch.parent_batch_id ? <span className="block text-xs text-muted-foreground">Resubmission of {batch.parent_batch_id}</span> : null}
+                    </TableCell>
                     <TableCell>
                       <div className="flex flex-wrap gap-2">
                         <Button size="sm" variant="outline" onClick={() => showBulkBatchDetails(batch)}>Details</Button>
+                        {(batch.resubmittable_rows ?? 0) > 0 ? (
+                          <Button size="sm" variant="secondary" onClick={() => props.onResubmitFailed(batch)} title="Run the failed rows again from the stored file">
+                            <RefreshCcw className="h-4 w-4" />
+                            Resubmit Failed ({batch.resubmittable_rows})
+                          </Button>
+                        ) : null}
                         <Button size="sm" variant="outline" onClick={() => exportBulkBatch(batch)} disabled={!batch.result_json}>
                           <FileDown className="h-4 w-4" />
                           Export

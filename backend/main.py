@@ -495,6 +495,11 @@ class BulkBatch(BaseModel):
     error_summary: str = ""
     result_json: str = ""
     created_by: str = "ipam-admin"
+    parent_batch_id: str = ""  # set on a resubmission of another batch's failed rows
+    resubmittable_rows: int = 0  # computed: failed rows that can be resubmitted (the file is stored)
+
+
+BULK_RESUBMITTABLE_OPERATIONS = {"ASSIGNMENT_IMPORT", "POOL_IMPORT", "ASSIGNMENT_RELEASE"}
 
 
 class RipeConfigUpdate(BaseModel):
@@ -1393,8 +1398,28 @@ def audit_from_row(row: sqlite3.Row) -> AuditEvent:
     return AuditEvent(**dict(row))
 
 
+def bulk_failed_row_numbers(result_json: str) -> list[int]:
+    """Input row numbers (2 = first data row) whose processing failed."""
+    try:
+        result = json.loads(result_json or "{}")
+    except (TypeError, ValueError):
+        return []
+    numbers = {
+        int(row.get("inputRowNumber") or 0)
+        for row in result.get("output_rows") or []
+        if str(row.get("processingStatus") or "").upper().startswith("FAILED")
+    }
+    return sorted(number for number in numbers if number >= 2)
+
+
 def bulk_batch_from_row(row: sqlite3.Row) -> BulkBatch:
-    return BulkBatch(**dict(row))
+    data = dict(row)
+    has_file = bool(data.pop("csv_text", "") or data.pop("has_file", 0))
+    data.pop("options_json", None)
+    batch = BulkBatch(**{key: value for key, value in data.items() if key in BulkBatch.model_fields})
+    if has_file and batch.operation_type in BULK_RESUBMITTABLE_OPERATIONS and batch.status not in {"RUNNING"}:
+        batch.resubmittable_rows = len(bulk_failed_row_numbers(batch.result_json))
+    return batch
 
 
 def ripe_config_from_row(row: sqlite3.Row) -> RipeConfigOut:
@@ -5618,6 +5643,10 @@ def init_db() -> None:
         refresh_ip_resource_pool_owners(connection)
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
+        bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
+        for column in ("csv_text", "options_json", "parent_batch_id"):
+            if column not in bulk_columns:
+                connection.execute(f"ALTER TABLE bulk_batches ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         backfill_deleted_assignments(connection)
         patch_pending_jobs_for_termination_policy(connection)
         remove_not_required_cst_jobs(connection)
@@ -9956,7 +9985,7 @@ def delete_pool(pool_id: str) -> None:
         record_audit(connection, "Pool Deletion", "pool", pool_id, pool.model_dump_json(), "Deleted retired resource")
 
 
-def create_bulk_batch(operation_type: str, payload: BulkCsvRequest) -> BulkBatch:
+def create_bulk_batch(operation_type: str, payload: BulkCsvRequest, parent_batch_id: str = "") -> BulkBatch:
     batch = BulkBatch(
         id=f"bulk-{uuid4().hex[:12]}",
         operation_type=operation_type,
@@ -9964,15 +9993,19 @@ def create_bulk_batch(operation_type: str, payload: BulkCsvRequest) -> BulkBatch
         file_name=payload.file_name,
         total_rows=csv_data_row_count(payload.csv_text),
         started_at=now_iso(),
+        parent_batch_id=parent_batch_id,
     )
     with connect() as connection:
-        data = batch.model_dump()
+        data = batch.model_dump(exclude={"resubmittable_rows"})
+        # The file and its options are kept so failed rows can be resubmitted without a new file.
+        data["csv_text"] = csv_text_value(payload.csv_text)
+        data["options_json"] = json.dumps({"allocated_pool": payload.allocated_pool, "allow_conflicts": payload.allow_conflicts})
         columns = list(data.keys())
         connection.execute(
             f"INSERT INTO bulk_batches ({', '.join(columns)}) VALUES ({', '.join(f':{column}' for column in columns)})",
             data,
         )
-        record_audit(connection, "Bulk Transaction Started", "bulk_batch", batch.id, "", batch.model_dump_json())
+        record_audit(connection, "Bulk Transaction Started", "bulk_batch", batch.id, "", batch.model_dump_json(exclude={"resubmittable_rows"}))
     return batch
 
 
@@ -11398,10 +11431,56 @@ def bulk_add_assignments(payload: BulkCsvRequest, background_tasks: BackgroundTa
     return batch
 
 
+@app.post("/bulk/batches/{batch_id}/resubmit-failed", response_model=BulkBatch, status_code=202)
+def resubmit_failed_bulk_rows(batch_id: str, background_tasks: BackgroundTasks) -> BulkBatch:
+    """Run the failed rows of a bulk batch again as a new batch, from the stored file (same header,
+    same operation and options). Fix the cause first (e.g. data, pool, CST readiness) and resubmit."""
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM bulk_batches WHERE id = ?", (batch_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Bulk batch not found")
+    batch = bulk_batch_from_row(row)
+    csv_text = str(row["csv_text"] or "") if "csv_text" in row.keys() else ""
+    if batch.status == "RUNNING":
+        raise HTTPException(status_code=409, detail="The batch is still running")
+    if batch.operation_type not in BULK_RESUBMITTABLE_OPERATIONS:
+        raise HTTPException(status_code=400, detail=f"{batch.operation_type} batches cannot be resubmitted")
+    if not csv_text:
+        raise HTTPException(status_code=409, detail="This batch was loaded before files were kept; load the failed rows from a file")
+    failed = set(bulk_failed_row_numbers(batch.result_json))
+    if not failed:
+        raise HTTPException(status_code=409, detail="The batch has no failed rows")
+    reader = csv.DictReader(StringIO(csv_text_value(csv_text).strip()))
+    fieldnames = list(reader.fieldnames or [])
+    selected = [raw for number, raw in enumerate(reader, start=2) if number in failed]
+    buffer = StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for raw in selected:
+        writer.writerow({key: value for key, value in raw.items() if key is not None})
+    try:
+        options = json.loads(str(row["options_json"] or "{}"))
+    except (TypeError, ValueError):
+        options = {}
+    base_name = batch.file_name or batch.id
+    payload = BulkCsvRequest(
+        csv_text=buffer.getvalue(),
+        file_name=f"{base_name} (failed rows of {batch.id})",
+        allocated_pool=bool(options.get("allocated_pool")),
+        allow_conflicts=bool(options.get("allow_conflicts")),
+    )
+    new_batch = create_bulk_batch(batch.operation_type, payload, parent_batch_id=batch.id)
+    with connect() as connection:
+        record_audit(connection, "Bulk Failed Rows Resubmitted", "bulk_batch", new_batch.id, batch.id, json.dumps({"rows": len(selected), "from": batch.id}))
+    background_tasks.add_task(run_bulk_batch, new_batch.id, new_batch.operation_type, payload.csv_text, payload.allocated_pool, payload.allow_conflicts)
+    return new_batch
+
+
 @app.get("/bulk/batches", response_model=list[BulkBatch])
 def list_bulk_batches() -> list[BulkBatch]:
     with connect() as connection:
-        rows = connection.execute("SELECT * FROM bulk_batches ORDER BY started_at DESC LIMIT 200").fetchall()
+        columns = ", ".join(field for field in BulkBatch.model_fields if field != "resubmittable_rows")
+        rows = connection.execute(f"SELECT {columns}, csv_text != '' AS has_file FROM bulk_batches ORDER BY started_at DESC LIMIT 200").fetchall()
     return [bulk_batch_from_row(row) for row in rows]
 
 
