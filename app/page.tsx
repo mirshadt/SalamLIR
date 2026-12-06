@@ -64,6 +64,9 @@ import {
   getRegistryCoverageAssignments,
   getAuditEvents,
   getBulkBatches,
+  confirmRipeAllocationDiscrepancy,
+  applyRipeAllocationDiscrepancy,
+  type RipeAllocationDiscrepancy,
   resubmitFailedBulkRows,
   getConflicts,
   acceptConflictAssignment,
@@ -2436,6 +2439,9 @@ function ResourceRegistry(props: {
           onSyncCstLir={props.onSyncCstLir}
         />
       ) : null}
+      {activeRegistryPanel === "lir-discovery" && props.ripeDiscoveryResult ? (
+        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? []} />
+      ) : null}
 
       {activeRegistryPanel === "ripe-worklist" ? (
         <RipeSyncWorklist resources={props.resources} activeResourceId={props.ripePushResourceId} onOpen={props.onOpen} onPushToRipe={props.onPushToRipe} onRefresh={props.onRefresh} />
@@ -2467,6 +2473,144 @@ function RegistryPanelButton({ active, disabled = false, icon, label, onClick }:
     </button>
   );
 }
+const RIPE_DISCREPANCY_STATUS_LABEL: Record<string, string> = {
+  PENDING_CONFIRMATION: "Seen once: confirm or rediscover",
+  READY: "Ready to apply",
+  BLOCKED: "Blocked",
+  APPLIED: "Applied",
+  RESOLVED: "No longer detected",
+};
+
+const RIPE_DISCREPANCY_CASE_LABEL: Record<string, string> = {
+  WHOLE_POOL: "Whole pool in CST",
+  SUBNETTED: "Subnetted in CST",
+  FULLY_SOLD: "Fully sold",
+};
+
+function RipeAllocationDiscrepancies({ items }: { items: RipeAllocationDiscrepancy[] }) {
+  const [rows, setRows] = useState<RipeAllocationDiscrepancy[]>(items);
+  const [busyId, setBusyId] = useState("");
+  const [message, setMessage] = useState("");
+  const [openId, setOpenId] = useState("");
+  useEffect(() => setRows(items), [items]);
+  const visible = rows.filter((row) => row.status !== "RESOLVED");
+  const replace = (updated: RipeAllocationDiscrepancy) => setRows((current) => current.map((row) => (row.id === updated.id ? updated : row)));
+  const act = async (row: RipeAllocationDiscrepancy, action: "confirm" | "apply") => {
+    if (action === "apply") {
+      const steps = row.plan.map((step) => `${step.operation === "DELETE" ? "DeleteLIR" : "SendLIR"} ${step.cidr}`).join("\n");
+      if (!window.confirm(`Apply the RIPE reduction for ${row.pool_cidr}?\n\nLocal pool becomes: ${row.kept.join(", ") || "nothing (fully sold)"}\nRemoved (sold): ${row.sold.join(", ")}\n\nCST chain:\n${steps || "none"}`)) return;
+    }
+    setBusyId(row.id);
+    try {
+      const updated = action === "confirm" ? await confirmRipeAllocationDiscrepancy(row.id) : await applyRipeAllocationDiscrepancy(row.id);
+      replace(updated);
+      setMessage(action === "confirm" ? `${row.pool_cidr} confirmed: ${updated.status}` : updated.message);
+    } catch (error) {
+      const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setMessage(`${row.pool_cidr}: ${detail || (error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      setBusyId("");
+    }
+  };
+  const exportRows = () => downloadBlob(
+    `ripe-allocation-discrepancies-${today()}.csv`,
+    "text/csv;charset=utf-8",
+    buildSimpleCsv(
+      ["Pool", "Case", "Status", "Kept (RIPE ALLOCATED PA)", "Sold", "CST records", "Planned CST steps", "Blockers", "Seen", "Batch"],
+      rows.map((row) => [
+        row.pool_cidr, RIPE_DISCREPANCY_CASE_LABEL[row.case_type] ?? row.case_type, RIPE_DISCREPANCY_STATUS_LABEL[row.status] ?? row.status,
+        row.kept.join(" "), row.sold.join(" "), row.cst_records.map((record) => `${record.cidr} ${record.part} ${record.transactionId}`).join(" | "),
+        row.plan.map((step) => `${step.operation} ${step.cidr}`).join(" > "), row.blockers.join(" | "), String(row.seen_count), row.batch_id,
+      ]),
+    ),
+  );
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div>
+            <CardTitle>RIPE Allocation Discrepancies</CardTitle>
+            <CardDescription>
+              CST-synced local pools holding space RIPE no longer allocates to Salam (kept = ALLOCATED PA under the maintainer; the rest is sold).
+              A finding is ready after two discovery runs or your confirmation. Apply replaces the local pool by its kept parts and queues one CST chain:
+              DeleteLIR the records covering sold space, then SendLIR the kept parts they covered. Subnetted pools keep their kept part unchanged;
+              active assignments in the sold part block.
+            </CardDescription>
+          </div>
+          <Button variant="outline" onClick={exportRows} disabled={!rows.length}>
+            <FileDown className="h-4 w-4" />
+            Export CSV
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {message ? <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm">{message}</div> : null}
+        {!visible.length ? <p className="text-sm text-muted-foreground">No discrepancies: every CST-synced pool matches RIPE.</p> : (
+          <div className="overflow-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Local pool</TableHead>
+                  <TableHead>Case</TableHead>
+                  <TableHead>Kept (RIPE)</TableHead>
+                  <TableHead>Sold</TableHead>
+                  <TableHead>Planned CST steps</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visible.map((row) => (
+                  <Fragment key={row.id}>
+                    <TableRow>
+                      <TableCell className="font-semibold">
+                        <button type="button" className="flex items-center gap-1 text-left" onClick={() => setOpenId(openId === row.id ? "" : row.id)}>
+                          {openId === row.id ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                          {row.pool_cidr}
+                        </button>
+                      </TableCell>
+                      <TableCell>{RIPE_DISCREPANCY_CASE_LABEL[row.case_type] ?? row.case_type}</TableCell>
+                      <TableCell>{row.kept.join(", ") || "-"}</TableCell>
+                      <TableCell>{row.sold.join(", ")}</TableCell>
+                      <TableCell className="text-xs">{row.plan.map((step) => `${step.operation === "DELETE" ? "DeleteLIR" : "SendLIR"} ${step.cidr}`).join(" > ") || "-"}</TableCell>
+                      <TableCell>
+                        <Badge variant={row.status === "READY" ? "success" : row.status === "BLOCKED" ? "warning" : row.status === "APPLIED" ? "default" : "muted"}>
+                          {RIPE_DISCREPANCY_STATUS_LABEL[row.status] ?? row.status}
+                        </Badge>
+                        {row.batch_id ? <span className="block font-mono text-xs text-muted-foreground">{row.batch_id}</span> : null}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          {row.status === "PENDING_CONFIRMATION" ? <Button size="sm" variant="outline" onClick={() => void act(row, "confirm")} disabled={busyId === row.id}>Confirm</Button> : null}
+                          {row.status === "READY" ? <Button size="sm" onClick={() => void act(row, "apply")} disabled={busyId === row.id}>{busyId === row.id ? <Loader2 className="h-4 w-4 animate-spin" /> : null}Apply</Button> : null}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                    {openId === row.id ? (
+                      <TableRow>
+                        <TableCell colSpan={7} className="bg-muted/20 text-xs">
+                          <div className="grid gap-2">
+                            {row.blockers.length ? <div><span className="font-semibold">Blockers:</span><ul className="ml-4 list-disc">{row.blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul></div> : null}
+                            <div><span className="font-semibold">CST records in the pool:</span>
+                              <ul className="ml-4 list-disc">{row.cst_records.map((record) => <li key={record.transactionId}>{record.cidr} ({record.part}, {record.cstStatus}) {record.transactionId}</li>)}</ul>
+                            </div>
+                            <div>Seen in {row.seen_count} discovery run(s){row.confirmed_at ? `, confirmed ${formatDateTime(row.confirmed_at)}` : ""}{row.applied_at ? `, applied ${formatDateTime(row.applied_at)}` : ""}.</div>
+                            {row.message ? <div>{row.message}</div> : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function RipePoolsDiscovery({
   result,
   status,

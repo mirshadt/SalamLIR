@@ -1,0 +1,227 @@
+"""RIPE allocation reduced: local CST-synced pools that hold space RIPE no longer allocates to Salam.
+
+Kept = RIPE ranges with maintainer ITC-NOC-MNT and status ALLOCATED PA; everything else in the pool is
+sold. Whole-pool CST record: DeleteLIR it, SendLIR the kept parts. Subnetted: records in the sold part are
+deleted, the kept part is unchanged. Active assignments in the sold part block. A finding is READY after
+two discovery runs or a confirmation.
+"""
+import json
+import shutil
+import tempfile
+import unittest
+from ipaddress import ip_network
+from pathlib import Path
+
+import backend.main as app
+from backend.tests.test_bulk_assignment_release import HEADER, business_row
+
+ALLOCATED = "ALLOCATED PA"
+
+
+def ripe_object(first: str, last: str, status: str, netname: str = "SA-ITC") -> dict:
+    return {
+        "attributes": {"attribute": [
+            {"name": "inetnum", "value": f"{first} - {last}"},
+            {"name": "netname", "value": netname},
+            {"name": "status", "value": status},
+        ]},
+        "link": {"href": ""},
+    }
+
+
+RIPE_TODAY = [
+    ripe_object("93.191.104.0", "93.191.107.255", ALLOCATED),
+    ripe_object("93.191.108.0", "93.191.111.255", "ASSIGNED PA", "SOLD-TO-OTHER"),  # sold: fails the filter
+    ripe_object("217.26.128.0", "217.26.131.255", ALLOCATED),
+    ripe_object("37.186.24.0", "37.186.27.255", ALLOCATED),
+    ripe_object("37.186.28.0", "37.186.29.255", ALLOCATED),
+    ripe_object("37.186.30.0", "37.186.30.255", ALLOCATED),
+    ripe_object("193.37.143.0", "193.37.143.255", "ASSIGNED PI", "KFMC-ITC"),
+]
+
+
+class RipeAllocationReductionTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = Path(tempfile.mkdtemp())
+        self.original_db_path = app.DB_PATH
+        app.DB_PATH = self.temp_dir / "ipam.test.db"
+        app.init_db()
+        self.calls: list[tuple[str, str, str]] = []
+        self.ripe_objects = list(RIPE_TODAY)
+
+        def fake_job(connection, config, resource, operation, payload, transaction_id):
+            self.calls.append((operation, resource.cidr, transaction_id))
+            return "SUCCESS", "", {"accepted": True, "externalApiCalled": True}
+
+        def fake_http(config, method, url, headers, body, timeout):
+            payload = json.loads(body or b"{}")
+            operation = "DELETE" if "Delete" in url else "UPDATE" if "Update" in url else "SEND"
+            transaction_id = str(app.cst_status_from_payload_value(payload, "transactionId") or "")
+            with app.connect() as connection:
+                row = connection.execute("SELECT cidr FROM cst_transaction_ledger WHERE transaction_id = ?", (transaction_id,)).fetchone()
+            self.calls.append((operation, row["cidr"] if row else "", transaction_id))
+            return 200, {"accepted": True}
+
+        def fake_ripe(config_row, inverse_attribute, maintainer, include_no_referenced=True):
+            return (list(self.ripe_objects) if inverse_attribute == "mnt-by" else []), f"{inverse_attribute} fake"
+
+        for name, fake in (("execute_cst_real_api_job", fake_job), ("cst_http_request", fake_http),
+                           ("ensure_cst_access_token", lambda *a, **k: "token"), ("query_ripe_objects_by_inverse", fake_ripe)):
+            self.addCleanup(setattr, app, name, getattr(app, name))
+            setattr(app, name, fake)
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_config SET enabled = 1, auto_execute = 1, send_enabled = 1, update_enabled = 1, delete_enabled = 1, hourly_request_limit = 3600000")
+
+    def tearDown(self):
+        app.DB_PATH = self.original_db_path
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    # --- helpers ---------------------------------------------------------------------------
+    def pool(self, cidr: str, ripe_status: str = ALLOCATED, send_whole: bool = True) -> app.ResourceRecord:
+        with app.connect() as connection:
+            pool = app.pool_from_network(ip_network(cidr), f"SA-ITC {cidr}", "Central", "RIPE")
+            data = pool.model_dump()
+            data.update({"source_system": app.RIPE_DISCOVERY_SOURCE_SYSTEM, "tags": f"source=RIPE;ripe_status={ripe_status}"})
+            pool = app.Pool(**data)
+            app.insert_pool(connection, pool)
+            resource = app.sync_pool_resource(connection, pool)
+            if send_whole:
+                app.create_cst_sync_jobs(connection, [(resource, "SEND")], "TEST_SEND")
+        self.calls.clear()
+        return resource
+
+    def assignment(self, cidr: str, size: int, customer: str, internal: bool = False):
+        row = business_row(cidr, size, customer, "SVC-1")
+        if internal:
+            row = row.replace("BUSINESS,", "INTERNAL,", 1).replace(f",{size},3,", f",{size},2,", 1)
+        result = app.process_assignment_bulk("\n".join([HEADER, row]))
+        self.assertEqual(result.imported, 1, result.errors)
+
+    def send_everything_in(self, cidr: str):
+        """CST holds the pool subnetted: every assignment and free block inside it is sent."""
+        network = ip_network(cidr)
+        with app.connect() as connection:
+            app.materialize_bulk_unassigned_fragments(connection)
+            resources = [
+                app.resource_from_row(row) for row in connection.execute("SELECT * FROM ip_resources WHERE source_entity_type IN ('assignment', ?)", (app.BULK_UNASSIGNED_FRAGMENT_SOURCE,)).fetchall()
+                if ip_network(row["cidr"]).subnet_of(network)
+            ]
+            app.create_cst_sync_jobs(connection, [(resource, "SEND") for resource in resources], "TEST_SEND")
+        self.calls.clear()
+
+    def discover(self):
+        return app.discovered_root_pools({"default_maintainer": "ITC-NOC-MNT"})
+
+    def finding(self, response, cidr):
+        return next(item for item in response.discrepancies if item.pool_cidr == cidr)
+
+    def local_pools(self) -> list[str]:
+        with app.connect() as connection:
+            return sorted(row[0] for row in connection.execute("SELECT cidr FROM pools").fetchall())
+
+    # --- tests -------------------------------------------------------------------------------
+    def test_detection_needs_two_runs_and_hides_sold_ranges(self):
+        self.pool("93.191.104.0/21")
+        self.pool("37.186.24.0/21")
+        self.pool("193.37.143.0/24", ripe_status="ASSIGNED PI")  # KFMC: legitimately Salam's, not PA
+        first = self.discover()
+        whole = self.finding(first, "93.191.104.0/21")
+        self.assertEqual((whole.case_type, whole.status, whole.kept, whole.sold), ("WHOLE_POOL", "PENDING_CONFIRMATION", ["93.191.104.0/22"], ["93.191.108.0/22"]))
+        self.assertEqual([(step["operation"], step["cidr"]) for step in whole.plan], [("DELETE", "93.191.104.0/21"), ("SEND", "93.191.104.0/22")])
+        split = self.finding(first, "37.186.24.0/21")
+        self.assertEqual((split.kept, split.sold), (["37.186.24.0/22", "37.186.28.0/23", "37.186.30.0/24"], ["37.186.31.0/24"]))
+        self.assertNotIn("193.37.143.0/24", [item.pool_cidr for item in first.discrepancies], "ASSIGNED PI pool is not judged by the PA filter")
+        self.assertNotIn("93.191.108.0/22", [row.cidr for row in first.rows], "sold range hidden from discovery")
+        self.assertIn("193.37.143.0/24", [row.cidr for row in first.rows])
+        self.assertEqual(self.calls, [], "detection changes nothing in CST")
+        self.assertEqual(self.finding(self.discover(), "93.191.104.0/21").status, "READY", "second run confirms")
+
+    def test_whole_pool_record_is_replaced_by_kept_part(self):
+        self.pool("93.191.104.0/21")
+        self.discover()
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        with app.connect() as connection:
+            old_tx = connection.execute("SELECT transaction_id FROM cst_transaction_ledger WHERE cidr = '93.191.104.0/21'").fetchone()[0]
+        applied = app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(applied.status, "APPLIED", applied.message)
+        self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [("DELETE", "93.191.104.0/21"), ("SEND", "93.191.104.0/22")])
+        self.assertEqual(self.local_pools(), ["93.191.104.0/22"])
+        with app.connect() as connection:
+            ledger = connection.execute("SELECT retired_at FROM cst_transaction_ledger WHERE transaction_id = ?", (old_tx,)).fetchone()
+        self.assertTrue(ledger["retired_at"], "old record deleted in CST, Transaction ID retired")
+        self.calls.clear()
+        again = self.discover()
+        self.assertNotIn("93.191.104.0/21", [item.pool_cidr for item in again.discrepancies if item.status != "APPLIED"])
+        self.assertEqual(self.calls, [])
+
+    def test_split_pool_sends_every_kept_part(self):
+        self.pool("37.186.24.0/21")
+        finding = self.finding(self.discover(), "37.186.24.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)  # confirmation replaces the second run
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [
+            ("DELETE", "37.186.24.0/21"), ("SEND", "37.186.24.0/22"), ("SEND", "37.186.28.0/23"), ("SEND", "37.186.30.0/24"),
+        ])
+        self.assertEqual(self.local_pools(), ["37.186.24.0/22", "37.186.28.0/23", "37.186.30.0/24"])
+
+    def test_subnetted_pool_deletes_only_sold_records(self):
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Internal", internal=True)
+        self.send_everything_in("217.26.128.0/21")
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        self.assertEqual(finding.case_type, "SUBNETTED")
+        parts = {record["cidr"]: record["part"] for record in finding.cst_records}
+        self.assertEqual(parts["217.26.128.0/24"], "KEPT")
+        self.assertEqual(parts["217.26.132.0/22"], "SOLD")
+        self.assertEqual([(step["operation"], step["cidr"]) for step in finding.plan], [("DELETE", "217.26.132.0/22")], "kept part unchanged")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [("DELETE", "217.26.132.0/22")])
+        self.assertEqual(self.local_pools(), ["217.26.128.0/22"])
+        with app.connect() as connection:
+            internal = app.find_resource_by_cidr(connection, "217.26.128.0/24")
+            pool = app.find_resource_by_cidr(connection, "217.26.128.0/22")
+            in_sold = sum(1 for row in connection.execute("SELECT cidr FROM ip_resources").fetchall() if ip_network(row[0]).overlaps(ip_network("217.26.132.0/22")))
+        self.assertEqual(internal.root_pool_uuid, pool.resource_uuid, "internal assignment re-linked to the kept pool")
+        self.assertEqual(in_sold, 0, "nothing left locally in the sold part")
+
+    def test_active_assignment_in_sold_part_blocks(self):
+        self.pool("93.191.104.0/21", send_whole=False)
+        self.assignment("93.191.108.0/30", 4, "Business Customer")
+        self.send_everything_in("93.191.104.0/21")
+        self.discover()
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        self.assertEqual(finding.status, "BLOCKED")
+        self.assertIn("93.191.108.0/30", " ".join(finding.blockers))
+        with self.assertRaises(app.HTTPException):
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.calls, [])
+
+    def test_fully_sold_pool_is_deleted(self):
+        self.pool("185.54.144.0/22")  # no ALLOCATED PA range left under the maintainer
+        finding = self.finding(self.discover(), "185.54.144.0/22")
+        self.assertEqual((finding.case_type, finding.kept), ("FULLY_SOLD", []))
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [("DELETE", "185.54.144.0/22")])
+        self.assertNotIn("185.54.144.0/22", self.local_pools())
+
+    def test_empty_ripe_answer_changes_nothing(self):
+        self.pool("93.191.104.0/21")
+        self.ripe_objects = []
+        response = self.discover()
+        self.assertEqual(response.discrepancies, [])
+
+    def test_changed_cst_state_is_caught_at_apply(self):
+        self.pool("93.191.104.0/21")
+        self.discover()
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        with app.connect() as connection:  # CST record deleted elsewhere since the review
+            connection.execute("UPDATE cst_transaction_ledger SET retired_at = '2026-12-06T00:00:00+00:00' WHERE cidr = '93.191.104.0/21'")
+        with self.assertRaises(app.HTTPException):
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

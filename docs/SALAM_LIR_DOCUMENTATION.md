@@ -512,6 +512,22 @@ Public allocated pools should be synchronized from RIPE. Local Register Subnet i
 - RIPE assignment report
 - RIPE push/removal workflows
 
+### 12.4 RIPE Allocation Discrepancies (allocation reduced / sold)
+
+Every **Discover RIPE Pools** run compares CST-synced local root pools with RIPE:
+
+- **Kept** = RIPE ranges under the maintainer (ITC-NOC-MNT) with status **ALLOCATED PA**. Everything else in a local pool is **sold** (another maintainer, another status, or no object). Sold ranges are hidden from the discovery list.
+- A pool is only judged when at least one qualifying RIPE range overlaps it; a pool with nothing qualifying counts as **fully sold** only if it was synced as ALLOCATED PA (an ASSIGNED PI pool such as KFMC is never flagged). An empty or failed RIPE answer produces no findings.
+- Each finding is **Seen once** until it shows up in a second discovery run or is **confirmed** by the reviewer; only then is it **Ready**.
+
+| Case | CST holds | Apply |
+| --- | --- | --- |
+| Whole pool in CST | one record equal to the pool | DeleteLIR the pool record, then SendLIR each kept part (Unassigned, new Transaction IDs) |
+| Subnetted in CST | several records | records fully in the kept part: no change; records in the sold part: DeleteLIR; a record crossing the boundary: DeleteLIR, then SendLIR its kept portion |
+| Fully sold | anything | DeleteLIR every record |
+
+**Blocked** while any active assignment (business or internal, reservations included) or a CST record still assigned lies in the sold part; business assignments are never changed. On Apply the plan is recomputed: if CST records changed since the review, Apply stops; if a recent GetLIR pull (last 24 h) contains a record of the plan with another subnet, Apply stops (a GetLIR page holds 1,000 records, so a record not found there is not a failure). Locally the pool is archived and replaced by its kept parts (children re-linked, free blocks in the sold part removed); in CST one ordered chain (workflow RIPE_ALLOCATION_REDUCED) is queued, sent when pending jobs are pushed. Example: 93.191.104.0/21 with only 93.191.104.0/22 still ALLOCATED PA becomes DeleteLIR 93.191.104.0/21 > SendLIR 93.191.104.0/22. API: `GET /ripe/allocation-discrepancies`, `POST /ripe/allocation-discrepancies/{id}/confirm`, `POST /ripe/allocation-discrepancies/{id}/apply`.
+
 ## 13. Database Overview
 
 Current local database:

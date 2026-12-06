@@ -648,10 +648,33 @@ class RipeDiscoveredRootPool(BaseModel):
     object_href: str = ""
 
 
+class RipeAllocationDiscrepancy(BaseModel):
+    """A CST-synced local pool whose RIPE allocation shrank: part of it no longer passes the RIPE filter
+    (maintainer + ALLOCATED PA), i.e. it was sold / is no longer under Salam's LIR."""
+    id: str
+    pool_cidr: str
+    pool_uuid: str = ""
+    case_type: str = ""          # WHOLE_POOL | SUBNETTED | FULLY_SOLD
+    status: str = ""             # PENDING_CONFIRMATION | READY | BLOCKED | APPLIED | RESOLVED
+    kept: list[str] = Field(default_factory=list)
+    sold: list[str] = Field(default_factory=list)
+    cst_records: list[dict] = Field(default_factory=list)   # {cidr, transactionId, part: SOLD|KEPT|CROSSING, cstStatus}
+    plan: list[dict] = Field(default_factory=list)          # ordered CST steps {operation, cidr, transactionId, reason}
+    blockers: list[str] = Field(default_factory=list)
+    seen_count: int = 0
+    first_seen_at: str = ""
+    last_seen_at: str = ""
+    confirmed_at: str = ""
+    applied_at: str = ""
+    batch_id: str = ""
+    message: str = ""
+
+
 class RipeDiscoveryResponse(BaseModel):
     maintainer: str
     rows: list[RipeDiscoveredRootPool]
     message: str = ""
+    discrepancies: list[RipeAllocationDiscrepancy] = Field(default_factory=list)
 
 
 class RipeDiscoverySyncRequest(BaseModel):
@@ -5643,6 +5666,7 @@ def init_db() -> None:
         refresh_ip_resource_pool_owners(connection)
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
+        connection.executescript(RIPE_ALLOCATION_DISCREPANCY_SCHEMA)
         bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
         for column in ("csv_text", "options_json", "parent_batch_id"):
             if column not in bulk_columns:
@@ -6533,6 +6557,13 @@ def cidr_parts(value: str) -> list[str]:
     return ripe_service.cidr_parts(value)
 
 
+def tag_value(tags: str, key: str) -> str:
+    for part in str(tags or "").split(";"):
+        if "=" in part and part.split("=", 1)[0].strip() == key:
+            return part.split("=", 1)[1].strip()
+    return ""
+
+
 def update_tag_string(tags: str, updates: dict[str, str]) -> str:
     pairs: dict[str, str] = {}
     for part in str(tags or "").split(";"):
@@ -6558,6 +6589,207 @@ def query_ripe_objects_by_inverse(config_row: sqlite3.Row, inverse_attribute: st
         include_no_referenced=include_no_referenced,
     )
 
+
+
+RIPE_KEPT_STATUS = "ALLOCATED PA"
+RIPE_DISCREPANCY_CONFIRM_RUNS = 2
+CST_RIPE_REDUCTION_WORKFLOW = "RIPE_ALLOCATION_REDUCED"
+RIPE_ALLOCATION_DISCREPANCY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
+  id TEXT PRIMARY KEY,
+  pool_cidr TEXT NOT NULL,
+  pool_uuid TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL DEFAULT '',
+  case_type TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT '',
+  detail_json TEXT NOT NULL DEFAULT '{}',
+  seen_count INTEGER NOT NULL DEFAULT 0,
+  first_seen_at TEXT NOT NULL DEFAULT '',
+  last_seen_at TEXT NOT NULL DEFAULT '',
+  confirmed_at TEXT NOT NULL DEFAULT '',
+  applied_at TEXT NOT NULL DEFAULT '',
+  batch_id TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ripe_discrepancy_pool ON ripe_allocation_discrepancies (pool_cidr);
+"""
+
+
+def network_intersections(container: IPv4Network, networks: list[IPv4Network]) -> list[IPv4Network]:
+    """The parts of `networks` inside `container`, as canonical CIDR blocks."""
+    low, high = int(container.network_address), int(container.broadcast_address)
+    ranges = sorted(
+        (max(low, int(network.network_address)), min(high, int(network.broadcast_address)))
+        for network in networks
+        if int(network.network_address) <= high and int(network.broadcast_address) >= low
+    )
+    merged: list[tuple[int, int]] = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return [block for start, end in merged for block in summarize_address_range(IPv4Address(start), IPv4Address(end))]
+
+
+def ripe_reduction_plan(connection: sqlite3.Connection, pool: ResourceRecord, kept: list[IPv4Network]) -> dict:
+    """CST and local consequences for a pool whose RIPE allocation is now only `kept`.
+
+    WHOLE_POOL  CST holds the pool as one record: DeleteLIR it, then SendLIR every kept part.
+    SUBNETTED   records fully in the kept part: no change. Records in the sold part: DeleteLIR. A record
+                crossing the boundary: DeleteLIR, then SendLIR its kept portion.
+    FULLY_SOLD  nothing kept: DeleteLIR every record.
+    Blocked while any active assignment (business or internal, reservations included) or a CST record
+    still assigned lies in the sold part; business assignments are never changed.
+    """
+    pool_net = normalize_network(pool.cidr)
+    sold = subtract_allocated_networks(pool_net, kept)
+    records = [(normalize_network(str(row["cidr"])), row) for _start, _end, row in cst_active_ledger_intervals(connection) if normalize_network(str(row["cidr"])).overlaps(pool_net)]
+    records.sort(key=lambda item: (int(item[0].network_address), item[0].prefixlen))
+    if not kept:
+        case_type = "FULLY_SOLD"
+    elif len(records) == 1 and records[0][0] == pool_net:
+        case_type = "WHOLE_POOL"
+    else:
+        case_type = "SUBNETTED"
+
+    def part_of(network: IPv4Network) -> str:
+        if any(network.subnet_of(block) for block in sold):
+            return "SOLD"
+        if any(network.overlaps(block) for block in sold):
+            return "CROSSING"
+        return "KEPT"
+
+    blockers: list[str] = []
+    for assignment in (assignment_from_row(row) for row in connection.execute("SELECT * FROM assignments").fetchall()):
+        if not assignment_active_for_conflict(assignment):
+            continue
+        network = network_of(assignment)
+        if network.overlaps(pool_net) and any(network.overlaps(block) for block in sold):
+            who = assignment.customer_name or assignment.organization_name or assignment.internal_application_name or assignment.id
+            blockers.append(f"Active assignment {assignment.cidr} ({who}, {assignment.status}) is in the sold part; release it first")
+    cst_records: list[dict] = []
+    plan: list[dict] = []
+    for network, row in records:
+        part = "CROSSING" if case_type == "WHOLE_POOL" and kept else part_of(network)
+        status_id = cst_recorded_assignment_status(connection, str(row["transaction_id"]))
+        cst_records.append({"cidr": str(network), "transactionId": str(row["transaction_id"]), "part": part, "cstStatus": assignment_status_id_name(status_id) if status_id else "Unknown"})
+        if part == "KEPT":
+            continue
+        if status_id not in (None, 1):
+            blockers.append(f"CST record {network} ({row['transaction_id']}) is still {assignment_status_id_name(status_id)} in CST; unassign it first")
+        plan.append({"operation": "DELETE", "cidr": str(network), "transactionId": str(row["transaction_id"]), "reason": "Old record covers space no longer allocated to Salam in RIPE"})
+        if part == "CROSSING":
+            for portion in network_intersections(network, kept):
+                plan.append({"operation": "SEND", "cidr": str(portion), "transactionId": "", "reason": f"Kept part of {network}, sent as Unassigned"})
+    return {
+        "case_type": case_type,
+        "kept": [str(network) for network in kept],
+        "sold": [str(network) for network in sold],
+        "cst_records": cst_records,
+        "plan": plan,
+        "blockers": list(dict.fromkeys(blockers)),
+    }
+
+
+def ripe_discrepancy_from_row(row: sqlite3.Row) -> RipeAllocationDiscrepancy:
+    detail = json.loads(str(row["detail_json"] or "{}"))
+    return RipeAllocationDiscrepancy(
+        id=str(row["id"]), pool_cidr=str(row["pool_cidr"]), pool_uuid=str(row["pool_uuid"]), case_type=str(row["case_type"]),
+        status=str(row["status"]), kept=detail.get("kept", []), sold=detail.get("sold", []), cst_records=detail.get("cst_records", []),
+        plan=detail.get("plan", []), blockers=detail.get("blockers", []), seen_count=int(row["seen_count"] or 0),
+        first_seen_at=str(row["first_seen_at"]), last_seen_at=str(row["last_seen_at"]), confirmed_at=str(row["confirmed_at"]),
+        applied_at=str(row["applied_at"]), batch_id=str(row["batch_id"]), message=str(row["message"]),
+    )
+
+
+def ripe_discrepancy_status(blockers: list[str], seen_count: int, confirmed_at: str) -> str:
+    if blockers:
+        return "BLOCKED"
+    if seen_count >= RIPE_DISCREPANCY_CONFIRM_RUNS or confirmed_at:
+        return "READY"
+    return "PENDING_CONFIRMATION"
+
+
+def detect_ripe_allocation_discrepancies(connection: sqlite3.Connection, allocated_pa: list[IPv4Network]) -> list[RipeAllocationDiscrepancy]:
+    """Local CST-synced root pools that hold space RIPE no longer allocates to Salam (ALLOCATED PA under the
+    maintainer). Nothing is changed in CST or the local registry; findings are stored for review. A finding
+    becomes READY after it is seen in two discovery runs (or is confirmed), so one bad RIPE answer cannot
+    lead to deletions. With no qualifying RIPE range at all (query failed or empty) nothing is evaluated."""
+    if not allocated_pa:
+        return [ripe_discrepancy_from_row(row) for row in connection.execute("SELECT * FROM ripe_allocation_discrepancies ORDER BY pool_cidr").fetchall()]
+    timestamp = now_iso()
+    active = cst_active_ledger_intervals(connection)
+    found_ids: set[str] = set()
+    for pool in top_level_public_pool_resources(connection):
+        pool_net = normalize_network(pool.cidr)
+        if not any(normalize_network(str(row["cidr"])).overlaps(pool_net) for _start, _end, row in active):
+            continue  # not in CST: nothing to report to CST
+        kept = network_intersections(pool_net, allocated_pa)
+        if kept == [pool_net]:
+            continue
+        if not kept:
+            # Fully sold only for pools synced as ALLOCATED PA; other pools (e.g. ASSIGNED PI, local pools
+            # RIPE does not list under the maintainer) cannot be judged by this filter.
+            pool_tags = connection.execute("SELECT tags FROM pools WHERE id = ?", (pool.source_entity_id,)).fetchone()
+            if pool_tags is None or tag_value(str(pool_tags["tags"] or ""), "ripe_status").strip().upper() != RIPE_KEPT_STATUS:
+                continue
+        detail = ripe_reduction_plan(connection, pool, kept)
+        if not detail["sold"]:
+            continue
+        discrepancy_id = stable_uuid("ripe-allocation-discrepancy", str(pool_net))
+        found_ids.add(discrepancy_id)
+        fingerprint = json.dumps([detail["kept"], detail["sold"]])
+        existing = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+        if existing is not None and str(existing["status"]) == "APPLIED" and str(existing["fingerprint"]) == fingerprint:
+            continue
+        same = existing is not None and str(existing["fingerprint"]) == fingerprint and str(existing["status"]) not in {"RESOLVED", "APPLIED"}
+        seen_count = (int(existing["seen_count"] or 0) + 1) if same else 1
+        confirmed_at = str(existing["confirmed_at"]) if same else ""
+        status = ripe_discrepancy_status(detail["blockers"], seen_count, confirmed_at)
+        connection.execute(
+            """
+            INSERT INTO ripe_allocation_discrepancies (id, pool_cidr, pool_uuid, fingerprint, case_type, status, detail_json, seen_count,
+              first_seen_at, last_seen_at, confirmed_at, applied_at, batch_id, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '')
+            ON CONFLICT(id) DO UPDATE SET pool_uuid = excluded.pool_uuid, fingerprint = excluded.fingerprint, case_type = excluded.case_type,
+              status = excluded.status, detail_json = excluded.detail_json, seen_count = excluded.seen_count,
+              first_seen_at = CASE WHEN ? THEN ripe_allocation_discrepancies.first_seen_at ELSE excluded.first_seen_at END,
+              last_seen_at = excluded.last_seen_at, confirmed_at = excluded.confirmed_at, applied_at = '', batch_id = '', message = ''
+            """,
+            (discrepancy_id, str(pool_net), pool.resource_uuid, fingerprint, detail["case_type"], status, json.dumps(detail), seen_count,
+             timestamp, timestamp, confirmed_at, 1 if same else 0),
+        )
+    for row in connection.execute("SELECT id FROM ripe_allocation_discrepancies WHERE status NOT IN ('APPLIED', 'RESOLVED')").fetchall():
+        if str(row["id"]) not in found_ids:
+            connection.execute("UPDATE ripe_allocation_discrepancies SET status = 'RESOLVED', message = ? WHERE id = ?", (f"No longer detected on {timestamp[:10]}", str(row["id"])))
+    return [ripe_discrepancy_from_row(row) for row in connection.execute("SELECT * FROM ripe_allocation_discrepancies ORDER BY pool_cidr").fetchall()]
+
+
+def cst_getlir_snapshot(connection: sqlite3.Connection, max_age_hours: int = 24) -> dict[str, str]:
+    """Transaction ID -> subnet from GetLIR pages pulled in the last `max_age_hours` (best effort; a page
+    holds at most 1000 records, so a missing ID proves nothing)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
+    snapshot: dict[str, str] = {}
+
+    def walk(value: object) -> None:
+        if isinstance(value, dict):
+            transaction_id = value.get("transactionId")
+            subnet = value.get("ipSubnet")
+            if transaction_id and subnet:
+                snapshot[str(transaction_id)] = str(subnet)
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for row in connection.execute("SELECT response_json FROM cst_sync_jobs WHERE operation = 'GET' AND status = 'SUCCESS' AND updated_at >= ?", (cutoff,)).fetchall():
+        try:
+            walk(json.loads(str(row["response_json"] or "{}")))
+        except (TypeError, ValueError):
+            continue
+    return snapshot
 
 
 def discovered_root_pools(config_row: sqlite3.Row) -> RipeDiscoveryResponse:
@@ -6654,10 +6886,34 @@ def discovered_root_pools(config_row: sqlite3.Row) -> RipeDiscoveryResponse:
                 object_href=str(ripe_object.get("link", {}).get("href", "")),
             )
         )
+    allocated_pa = [
+        network
+        for start, end, _ripe_object, values in candidates
+        if str(values.get("status", "")).strip().upper() == RIPE_KEPT_STATUS
+        for network in summarize_address_range(IPv4Address(start), IPv4Address(end))
+    ]
+    with connect() as connection:
+        discrepancies = detect_ripe_allocation_discrepancies(connection, allocated_pa)
+    sold_networks = [normalize_network(cidr) for item in discrepancies if item.status != "APPLIED" for cidr in item.sold]
+    hidden = 0
+    if sold_networks:
+        # Sold ranges no longer pass the RIPE filter for Salam: they are not offered for sync.
+        visible: list[RipeDiscoveredRootPool] = []
+        for row in rows:
+            parts = [normalize_network(part) for part in cidr_parts(row.cidr)]
+            if str(row.ripe_status).strip().upper() != RIPE_KEPT_STATUS and parts and all(any(part.subnet_of(sold) for sold in sold_networks) for part in parts):
+                hidden += 1
+                continue
+            visible.append(row)
+        rows = visible
+    open_count = sum(1 for item in discrepancies if item.status not in {"APPLIED", "RESOLVED"})
     return RipeDiscoveryResponse(
         maintainer=maintainer,
         rows=rows,
-        message=f"{mnt_by_message}; {mnt_lower_message}. Merged and de-duplicated maintainer inetnum objects, sorted largest ranges first, then retained {len(rows)} RIPE root pools after containment filtering for maintainer {maintainer}.",
+        discrepancies=discrepancies,
+        message=f"{mnt_by_message}; {mnt_lower_message}. Merged and de-duplicated maintainer inetnum objects, sorted largest ranges first, then retained {len(rows)} RIPE root pools after containment filtering for maintainer {maintainer}."
+        + (f" {open_count} local pool(s) hold space RIPE no longer allocates to Salam (see RIPE allocation discrepancies)" if open_count else "")
+        + (f"; {hidden} sold range(s) hidden." if hidden else ("." if open_count else "")),
     )
 
 
@@ -7748,6 +8004,153 @@ def query_ripe_report(payload: RipeReportRequest) -> RipeReportResponse:
         rows=rows,
         message=message,
     )
+
+@app.get("/ripe/allocation-discrepancies", response_model=list[RipeAllocationDiscrepancy])
+def list_ripe_allocation_discrepancies() -> list[RipeAllocationDiscrepancy]:
+    with connect() as connection:
+        return [ripe_discrepancy_from_row(row) for row in connection.execute("SELECT * FROM ripe_allocation_discrepancies ORDER BY pool_cidr").fetchall()]
+
+
+@app.post("/ripe/allocation-discrepancies/{discrepancy_id}/confirm", response_model=RipeAllocationDiscrepancy)
+def confirm_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDiscrepancy:
+    """Reviewer confirms the RIPE finding, so it does not need a second discovery run."""
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
+        if str(row["status"]) in {"APPLIED", "RESOLVED"}:
+            raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}")
+        timestamp = now_iso()
+        detail = json.loads(str(row["detail_json"] or "{}"))
+        status = ripe_discrepancy_status(detail.get("blockers", []), int(row["seen_count"] or 0), timestamp)
+        connection.execute("UPDATE ripe_allocation_discrepancies SET confirmed_at = ?, status = ? WHERE id = ?", (timestamp, status, discrepancy_id))
+        record_audit(connection, "RIPE Allocation Discrepancy Confirmed", "ripe_allocation_discrepancy", discrepancy_id, "", str(row["pool_cidr"]))
+        return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
+
+
+@app.post("/ripe/allocation-discrepancies/{discrepancy_id}/apply", response_model=RipeAllocationDiscrepancy)
+def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDiscrepancy:
+    """Bring the local LIR and CST in line with RIPE for one reduced pool.
+
+    Locally the pool is replaced by its kept parts (children re-linked; free blocks in the sold part
+    removed). In CST one ordered chain: DeleteLIR the records covering sold space, then SendLIR the kept
+    parts they covered. Under controlled sync the chain waits in CST Sync Monitor until pushed.
+    """
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
+        if str(row["status"]) != "READY":
+            raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}; only READY discrepancies can be applied")
+        stored = json.loads(str(row["detail_json"] or "{}"))
+        pool_row = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (str(row["pool_uuid"]),)).fetchone()
+        if pool_row is None:
+            raise HTTPException(status_code=409, detail="The local pool no longer exists; run Discover RIPE Pools again")
+        pool_resource = resource_from_row(pool_row)
+        kept = [normalize_network(cidr) for cidr in stored.get("kept", [])]
+        detail = ripe_reduction_plan(connection, pool_resource, kept)
+        if detail["blockers"]:
+            connection.execute("UPDATE ripe_allocation_discrepancies SET status = 'BLOCKED', detail_json = ? WHERE id = ?", (json.dumps(detail), discrepancy_id))
+            connection.commit()
+            raise HTTPException(status_code=409, detail="Blocked: " + "; ".join(detail["blockers"][:5]))
+        signature = lambda plan: [(step["operation"], step["cidr"], step["transactionId"]) for step in plan]
+        if signature(detail["plan"]) != signature(stored.get("plan", [])):
+            connection.execute("UPDATE ripe_allocation_discrepancies SET detail_json = ? WHERE id = ?", (json.dumps(detail), discrepancy_id))
+            connection.commit()
+            raise HTTPException(status_code=409, detail="CST records changed since the review; check the updated plan and apply again")
+        snapshot = cst_getlir_snapshot(connection)
+        verified = 0
+        for step in detail["plan"]:
+            if step["operation"] != "DELETE" or step["transactionId"] not in snapshot:
+                continue
+            if normalize_network(snapshot[step["transactionId"]]) != normalize_network(step["cidr"]):
+                raise HTTPException(status_code=409, detail=f"CST live data (GetLIR) shows {step['transactionId']} as {snapshot[step['transactionId']]}, not {step['cidr']}; run Discover again")
+            verified += 1
+
+        # --- local: replace the pool by its kept parts
+        old_pool_row = connection.execute("SELECT * FROM pools WHERE id = ?", (pool_resource.source_entity_id,)).fetchone()
+        old_pool = pool_from_row(old_pool_row) if old_pool_row else None
+        children = [resource_from_row(item) for item in connection.execute(
+            "SELECT * FROM ip_resources WHERE root_pool_uuid = ? AND resource_uuid != ?", (pool_resource.resource_uuid, pool_resource.resource_uuid)
+        ).fetchall()]
+        archive_ip_resource(connection, pool_resource.resource_uuid, "RIPE_ALLOCATION_REDUCED")
+        connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (pool_resource.resource_uuid,))
+        if old_pool_row is not None:
+            connection.execute("DELETE FROM pools WHERE id = ?", (old_pool_row["id"],))
+        timestamp = now_iso()
+        new_pools: list[tuple[IPv4Network, ResourceRecord]] = []
+        for network in kept:
+            name = (old_pool.name if old_pool else "RIPE Root Pool") + (f" {network}" if len(kept) > 1 or network != normalize_network(pool_resource.cidr) else "")
+            pool = pool_from_network(network, name, (old_pool.region if old_pool else "SA") or "SA", "RIPE")
+            data = pool.model_dump()
+            data.update({
+                "description": f"RIPE allocation {network} (reduced from {pool_resource.cidr} on {timestamp[:10]})",
+                "category": "IP Subnet", "resource_role": "ParentPool", "allocation_policy": "Boundary partitioning",
+                "owner": (old_pool.owner if old_pool else "") or "ITC-NOC-MNT", "provider": "RIPE", "source_system": RIPE_DISCOVERY_SOURCE_SYSTEM,
+                "last_audit_at": timestamp,
+                "tags": f"source=RIPE;pool_type=Allocated Pool;discovery_method=RIPE IP Pools Discovery;sync_status=Synced;ripe_status={RIPE_KEPT_STATUS};ripe_discovery_presence=Current;reduced_from={pool_resource.cidr}",
+            })
+            pool = Pool(**data)
+            insert_pool(connection, pool)
+            new_pools.append((network, sync_pool_resource(connection, pool)))
+        connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (pool_resource.resource_uuid,))
+        for child in children:
+            child_net = normalize_network(child.cidr)
+            target = next((resource for network, resource in new_pools if child_net.subnet_of(network)), None)
+            if target is None:
+                if child.source_entity_type == "assignment":
+                    raise HTTPException(status_code=409, detail=f"Assignment {child.cidr} is outside the kept RIPE space; release it first")
+                connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (child.resource_uuid,))
+                connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (child.resource_uuid,))
+                continue
+            connection.execute(
+                "UPDATE ip_resources SET root_pool_uuid = ?, parent_resource_uuid = CASE WHEN parent_resource_uuid = ? THEN ? ELSE parent_resource_uuid END WHERE resource_uuid = ?",
+                (target.resource_uuid, pool_resource.resource_uuid, target.resource_uuid, child.resource_uuid),
+            )
+        materialize_bulk_unassigned_fragments(connection)
+
+        # --- CST: one ordered chain
+        operations: list[tuple[ResourceRecord, str]] = []
+        for step in detail["plan"]:
+            if step["operation"] == "DELETE":
+                ledger = connection.execute("SELECT * FROM cst_transaction_ledger WHERE transaction_id = ?", (step["transactionId"],)).fetchone()
+                if ledger is not None:
+                    operations.append((cst_resource_from_ledger(ledger), "DELETE"))
+        send_targets = [normalize_network(step["cidr"]) for step in detail["plan"] if step["operation"] == "SEND"]
+        sent: set[str] = set()
+        for target_net in send_targets:
+            pool_match = next((resource for network, resource in new_pools if network == target_net), None)
+            has_children = pool_match is not None and connection.execute(
+                "SELECT 1 FROM ip_resources WHERE root_pool_uuid = ? AND resource_uuid != ? LIMIT 1", (pool_match.resource_uuid, pool_match.resource_uuid)
+            ).fetchone() is not None
+            if pool_match is not None and not has_children:
+                candidates = [pool_match]
+            else:
+                candidates = [
+                    resource_from_row(item)
+                    for item in connection.execute("SELECT * FROM ip_resources WHERE source_entity_type = ? AND ip_type = 'PUBLIC'", (BULK_UNASSIGNED_FRAGMENT_SOURCE,)).fetchall()
+                    if normalize_network(str(item["cidr"])).subnet_of(target_net)
+                ]
+            for resource in candidates:
+                if resource.resource_uuid not in sent:
+                    sent.add(resource.resource_uuid)
+                    operations.append((resource, "SEND"))
+        batch_id = ""
+        if operations:
+            jobs = create_cst_sync_jobs(connection, operations, CST_RIPE_REDUCTION_WORKFLOW, queue_only=cst_controlled_sync(connection), chains=[f"ripe-reduce-{discrepancy_id[:8]}"] * len(operations))
+            batch_id = jobs[0].batch_id if jobs else ""
+        message = (
+            f"Pool {pool_resource.cidr} replaced by {', '.join(str(n) for n in kept) or 'nothing (fully sold)'}; "
+            f"CST chain: {', '.join(f'{op} {res.cidr}' for res, op in operations) or 'none'}"
+            + (f"; {verified} record(s) confirmed in the GetLIR snapshot" if verified else "; no GetLIR snapshot covered these records")
+        )
+        connection.execute(
+            "UPDATE ripe_allocation_discrepancies SET status = 'APPLIED', applied_at = ?, batch_id = ?, message = ?, detail_json = ? WHERE id = ?",
+            (timestamp, batch_id, message, json.dumps(detail), discrepancy_id),
+        )
+        record_audit(connection, "RIPE Allocation Reduction Applied", "ripe_allocation_discrepancy", discrepancy_id, json.dumps(stored), message)
+        return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
+
 
 @app.get("/ripe/discovery/root-pools", response_model=RipeDiscoveryResponse)
 def discover_ripe_root_pools() -> RipeDiscoveryResponse:
