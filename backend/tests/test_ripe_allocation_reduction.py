@@ -48,8 +48,25 @@ class RipeAllocationReductionTest(unittest.TestCase):
         app.init_db()
         self.calls: list[tuple[str, str, str]] = []
         self.ripe_objects = list(RIPE_TODAY)
+        self.getlir_pages: list[int] = []
+        self.live_extra: list[dict] = []        # records CST holds that the local LIR does not know
+        self.live_hidden: set[str] = set()      # Transaction IDs CST no longer holds
+        self.live_padding = 0                   # unrelated records, to force several GetLIR pages
+
+        def live_records(connection):
+            records = [
+                {"transactionId": str(row["transaction_id"]), "ipSubnet": str(row["cidr"]), "assignmentStatusId": app.cst_recorded_assignment_status(connection, str(row["transaction_id"])) or 1}
+                for _start, _end, row in app.cst_active_ledger_intervals(connection) if str(row["transaction_id"]) not in self.live_hidden
+            ]
+            records += [{"transactionId": f"pad-{n}", "ipSubnet": f"10.{n // 65536 % 256}.{n // 256 % 256}.{n % 256}/32", "assignmentStatusId": 1} for n in range(self.live_padding)]
+            return records + self.live_extra
 
         def fake_job(connection, config, resource, operation, payload, transaction_id):
+            if operation == "GET":
+                page = int(payload.get("pageNumber", 1)); size = int(payload.get("pageSize", 1000))
+                self.getlir_pages.append(page)
+                records = live_records(connection)[(page - 1) * size:page * size]
+                return "SUCCESS", "", {"accepted": True, "externalApiCalled": True, "body": {"data": records}}
             self.calls.append((operation, resource.cidr, transaction_id))
             return "SUCCESS", "", {"accepted": True, "externalApiCalled": True}
 
@@ -205,6 +222,63 @@ class RipeAllocationReductionTest(unittest.TestCase):
         app.apply_ripe_allocation_discrepancy(finding.id)
         self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [("DELETE", "185.54.144.0/22")])
         self.assertNotIn("185.54.144.0/22", self.local_pools())
+
+    def test_full_live_check_reads_every_getlir_page(self):
+        self.pool("93.191.104.0/21")
+        self.live_padding = 2500  # 2,501+ records: three pages of 1,000
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        applied = app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.getlir_pages, [1, 2, 3])
+        self.assertIn("3 GetLIR page(s)", applied.message)
+
+    def test_live_cst_differences_block_apply(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        self.live_extra = [{"transactionId": "unknown-tx", "ipSubnet": "93.191.110.0/24", "assignmentStatusId": 1}]
+        with self.assertRaises(app.HTTPException) as caught:
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertIn("does not know", caught.exception.detail)
+        self.live_extra = []
+        self.live_hidden = {finding.cst_records[0]["transactionId"]}
+        with self.assertRaises(app.HTTPException) as caught:
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertIn("no longer holds", caught.exception.detail)
+        self.assertEqual(self.calls, [], "nothing sent when live CST differs")
+
+    def test_business_records_are_not_part_of_the_live_comparison(self):
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Kept Business Customer")
+        self.send_everything_in("217.26.128.0/21")
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        business_tx = next(record["transactionId"] for record in finding.cst_records if record["cidr"] == "217.26.128.0/24")
+        self.live_hidden = {business_tx}  # a business record differing live does not matter here
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(app.apply_ripe_allocation_discrepancy(finding.id).status, "APPLIED")
+
+    def test_unsynced_subnet_in_pool_blocks(self):
+        self.pool("93.191.104.0/21")
+        self.assignment("93.191.104.0/30", 4, "Not Sent Yet")  # kept part, never sent to CST
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        self.assertEqual(finding.status, "BLOCKED")
+        self.assertIn("sync it to CST first", " ".join(finding.blockers))
+
+    def test_assigned_sub_pool_cannot_be_sold(self):
+        self.pool("93.191.104.0/21", send_whole=False)
+        with app.connect() as connection:
+            parent = app.find_resource_by_cidr(connection, "93.191.104.0/21")
+            sub = app.pool_from_network(ip_network("93.191.108.0/24"), "Sub pool", "Central", "API")
+            data = sub.model_dump(); data.update({"parent_cidr": "93.191.104.0/21"})
+            sub = app.Pool(**{k: v for k, v in data.items() if k in app.Pool.model_fields})
+            app.insert_pool(connection, sub)
+            resource = app.sync_pool_resource(connection, sub)
+            connection.execute("UPDATE ip_resources SET root_pool_uuid = ?, parent_resource_uuid = ?, cidr_role = 'POOL' WHERE resource_uuid = ?", (parent.resource_uuid, parent.resource_uuid, resource.resource_uuid))
+        self.assignment("93.191.108.0/30", 4, "Customer In Sub Pool")
+        self.send_everything_in("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        self.assertEqual(finding.status, "BLOCKED")
+        self.assertIn("Sub-pool 93.191.108.0/24 is assigned", " ".join(finding.blockers))
 
     def test_empty_ripe_answer_changes_nothing(self):
         self.pool("93.191.104.0/21")

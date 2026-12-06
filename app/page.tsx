@@ -2533,8 +2533,9 @@ function RipeAllocationDiscrepancies({ items }: { items: RipeAllocationDiscrepan
             <CardDescription>
               CST-synced local pools holding space RIPE no longer allocates to Salam (kept = ALLOCATED PA under the maintainer; the rest is sold).
               A finding is ready after two discovery runs or your confirmation. Apply replaces the local pool by its kept parts and queues one CST chain:
-              DeleteLIR the records covering sold space, then SendLIR the kept parts they covered. Subnetted pools keep their kept part unchanged;
-              active assignments in the sold part block.
+              DeleteLIR the records covering sold space, then SendLIR the kept parts they covered. Subnetted pools keep their kept part unchanged.
+              Blocked while active assignments or assigned sub-pools are in the sold part, or anything in the pool is not in sync with CST.
+              Apply first pulls every GetLIR page and checks the pool-level records against live CST.
             </CardDescription>
           </div>
           <Button variant="outline" onClick={exportRows} disabled={!rows.length}>
