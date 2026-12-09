@@ -53,20 +53,32 @@ class RipeAllocationReductionTest(unittest.TestCase):
         self.live_hidden: set[str] = set()      # Transaction IDs CST no longer holds
         self.live_padding = 0                   # unrelated records, to force several GetLIR pages
 
+        self.getlir_payloads: list[dict] = []
+        self.live_page_cap = 1000               # CST may serve fewer records per page than asked
+
+        def spec_record(transaction_id, subnet, status_id):
+            # GetLIRData lirDataList item, as in the CST LIR spec (string values, nested assignmentStatus)
+            return {"transactionId": transaction_id, "serviceProvider": {"id": "5", "name": "SALAM"}, "ipSubnet": subnet, "asn": "AS35753",
+                    "ipVersion": {"id": "1", "name": "IPv4"}, "assignmentStatus": {"id": str(status_id), "name": "x"}}
+
         def live_records(connection):
             records = [
-                {"transactionId": str(row["transaction_id"]), "ipSubnet": str(row["cidr"]), "assignmentStatusId": app.cst_recorded_assignment_status(connection, str(row["transaction_id"])) or 1}
+                spec_record(str(row["transaction_id"]), str(row["cidr"]), app.cst_recorded_assignment_status(connection, str(row["transaction_id"])) or 1)
                 for _start, _end, row in app.cst_active_ledger_intervals(connection) if str(row["transaction_id"]) not in self.live_hidden
             ]
-            records += [{"transactionId": f"pad-{n}", "ipSubnet": f"10.{n // 65536 % 256}.{n // 256 % 256}.{n % 256}/32", "assignmentStatusId": 1} for n in range(self.live_padding)]
+            records += [spec_record(f"pad-{n}", f"10.{n // 65536 % 256}.{n // 256 % 256}.{n % 256}/32", 1) for n in range(self.live_padding)]
             return records + self.live_extra
 
         def fake_job(connection, config, resource, operation, payload, transaction_id):
             if operation == "GET":
-                page = int(payload.get("pageNumber", 1)); size = int(payload.get("pageSize", 1000))
-                self.getlir_pages.append(page)
-                records = live_records(connection)[(page - 1) * size:page * size]
-                return "SUCCESS", "", {"accepted": True, "externalApiCalled": True, "body": {"data": records}}
+                page = int(payload.get("pageNumber", 1)); size = min(int(payload.get("pageSize", 1000)), self.live_page_cap)
+                self.getlir_pages.append(page); self.getlir_payloads.append(dict(payload))
+                everything = live_records(connection)
+                page_count = max(1, -(-len(everything) // size))
+                body = {"data": {"pagination": {"totalRecords": str(len(everything)), "pageCount": str(page_count), "hasMoreData": "true" if page < page_count else "false"},
+                                 "lirDataList": everything[(page - 1) * size:page * size]},
+                        "status": {"status": "true", "httpCode": "200"}}
+                return "SUCCESS", "", {"accepted": True, "externalApiCalled": True, "body": body}
             self.calls.append((operation, resource.cidr, transaction_id))
             return "SUCCESS", "", {"accepted": True, "externalApiCalled": True}
 
@@ -129,6 +141,16 @@ class RipeAllocationReductionTest(unittest.TestCase):
     def discover(self):
         return app.discovered_root_pools({"default_maintainer": "ITC-NOC-MNT"})
 
+    def age_sightings(self, hours: int = 2):
+        with app.connect() as connection:
+            connection.execute("UPDATE ripe_allocation_discrepancies SET last_seen_at = ?", ((app.datetime.now(app.timezone.utc) - app.timedelta(hours=hours)).isoformat(),))
+
+    def discover_twice(self):
+        """Two separate observations: the second run comes more than an hour after the first."""
+        self.discover()
+        self.age_sightings()
+        return self.discover()
+
     def finding(self, response, cidr):
         return next(item for item in response.discrepancies if item.pool_cidr == cidr)
 
@@ -151,12 +173,13 @@ class RipeAllocationReductionTest(unittest.TestCase):
         self.assertNotIn("93.191.108.0/22", [row.cidr for row in first.rows], "sold range hidden from discovery")
         self.assertIn("193.37.143.0/24", [row.cidr for row in first.rows])
         self.assertEqual(self.calls, [], "detection changes nothing in CST")
-        self.assertEqual(self.finding(self.discover(), "93.191.104.0/21").status, "READY", "second run confirms")
+        self.assertEqual(self.finding(self.discover(), "93.191.104.0/21").status, "PENDING_CONFIRMATION", "an immediate re-run is not a second observation")
+        self.age_sightings()
+        self.assertEqual(self.finding(self.discover(), "93.191.104.0/21").status, "READY", "a later run confirms")
 
     def test_whole_pool_record_is_replaced_by_kept_part(self):
         self.pool("93.191.104.0/21")
-        self.discover()
-        finding = self.finding(self.discover(), "93.191.104.0/21")
+        finding = self.finding(self.discover_twice(), "93.191.104.0/21")
         with app.connect() as connection:
             old_tx = connection.execute("SELECT transaction_id FROM cst_transaction_ledger WHERE cidr = '93.191.104.0/21'").fetchone()[0]
         applied = app.apply_ripe_allocation_discrepancy(finding.id)
@@ -206,8 +229,7 @@ class RipeAllocationReductionTest(unittest.TestCase):
         self.pool("93.191.104.0/21", send_whole=False)
         self.assignment("93.191.108.0/30", 4, "Business Customer")
         self.send_everything_in("93.191.104.0/21")
-        self.discover()
-        finding = self.finding(self.discover(), "93.191.104.0/21")
+        finding = self.finding(self.discover_twice(), "93.191.104.0/21")
         self.assertEqual(finding.status, "BLOCKED")
         self.assertIn("93.191.108.0/30", " ".join(finding.blockers))
         with self.assertRaises(app.HTTPException):
@@ -231,12 +253,13 @@ class RipeAllocationReductionTest(unittest.TestCase):
         applied = app.apply_ripe_allocation_discrepancy(finding.id)
         self.assertEqual(self.getlir_pages, [1, 2, 3])
         self.assertIn("3 GetLIR page(s)", applied.message)
+        self.assertEqual(self.getlir_payloads[0], {"pageNumber": 1, "pageSize": 1000}, "body as in the GetLIRData spec")
 
     def test_live_cst_differences_block_apply(self):
         self.pool("93.191.104.0/21")
         finding = self.finding(self.discover(), "93.191.104.0/21")
         app.confirm_ripe_allocation_discrepancy(finding.id)
-        self.live_extra = [{"transactionId": "unknown-tx", "ipSubnet": "93.191.110.0/24", "assignmentStatusId": 1}]
+        self.live_extra = [{"transactionId": "unknown-tx", "ipSubnet": "93.191.110.0/24", "assignmentStatus": {"id": "1", "name": "Unassigned"}}]
         with self.assertRaises(app.HTTPException) as caught:
             app.apply_ripe_allocation_discrepancy(finding.id)
         self.assertIn("does not know", caught.exception.detail)
@@ -280,6 +303,64 @@ class RipeAllocationReductionTest(unittest.TestCase):
         self.assertEqual(finding.status, "BLOCKED")
         self.assertIn("Sub-pool 93.191.108.0/24 is assigned", " ".join(finding.blockers))
 
+    def test_pagination_follows_has_more_data_not_page_length(self):
+        self.pool("93.191.104.0/21")
+        self.live_padding = 900
+        self.live_page_cap = 500  # CST serves 500 per page: a short first page is not the end
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.getlir_pages, [1, 2])
+
+    def test_failed_ripe_query_produces_no_findings(self):
+        self.pool("93.191.104.0/21")
+        original = app.query_ripe_objects_by_inverse
+        def half_failed(config_row, inverse_attribute, maintainer, include_no_referenced=True):
+            if inverse_attribute == "mnt-lower":
+                return [], "mnt-lower query failed: timed out"
+            return original(config_row, inverse_attribute, maintainer, include_no_referenced)
+        app.query_ripe_objects_by_inverse = half_failed
+        self.assertEqual(self.discover().discrepancies, [], "an incomplete RIPE answer is not judged")
+
+    def test_unsent_free_block_in_sold_part_does_not_block(self):
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Internal", internal=True)
+        self.send_everything_in("217.26.128.0/21")
+        with app.connect() as connection:  # pretend the sold free block was never sent
+            connection.execute("UPDATE cst_transaction_ledger SET retired_at = '2026-01-01T00:00:00+00:00' WHERE cidr = '217.26.132.0/22'")
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        self.assertNotEqual(finding.status, "BLOCKED", finding.blockers)
+
+    def test_unknown_live_business_record_blocks(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        self.live_extra = [{"transactionId": "biz-unknown", "ipSubnet": "93.191.105.0/24", "assignmentStatus": {"id": "3", "name": "Business"}}]
+        with self.assertRaises(app.HTTPException) as caught:
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertIn("does not know", caught.exception.detail)
+
+    def test_getlir_disabled_stops_apply(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_config SET get_enabled = 0")
+        with self.assertRaises(app.HTTPException):
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.calls, [])
+
+    def test_kept_part_equal_to_sub_pool_reuses_it(self):
+        self.pool("93.191.104.0/21")
+        with app.connect() as connection:
+            sub = app.pool_from_network(ip_network("93.191.104.0/22"), "Existing sub pool", "Central", "API")
+            app.insert_pool(connection, sub)
+            app.sync_pool_resource(connection, sub)
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertEqual(self.local_pools(), ["93.191.104.0/22"], "one pool, not a duplicate CIDR")
+
     def test_empty_ripe_answer_changes_nothing(self):
         self.pool("93.191.104.0/21")
         self.ripe_objects = []
@@ -288,8 +369,7 @@ class RipeAllocationReductionTest(unittest.TestCase):
 
     def test_changed_cst_state_is_caught_at_apply(self):
         self.pool("93.191.104.0/21")
-        self.discover()
-        finding = self.finding(self.discover(), "93.191.104.0/21")
+        finding = self.finding(self.discover_twice(), "93.191.104.0/21")
         with app.connect() as connection:  # CST record deleted elsewhere since the review
             connection.execute("UPDATE cst_transaction_ledger SET retired_at = '2026-12-06T00:00:00+00:00' WHERE cidr = '93.191.104.0/21'")
         with self.assertRaises(app.HTTPException):

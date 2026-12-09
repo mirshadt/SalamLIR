@@ -6593,6 +6593,7 @@ def query_ripe_objects_by_inverse(config_row: sqlite3.Row, inverse_attribute: st
 
 RIPE_KEPT_STATUS = "ALLOCATED PA"
 RIPE_DISCREPANCY_CONFIRM_RUNS = 2
+RIPE_DISCREPANCY_MIN_GAP_SECONDS = 3600  # a repeat sighting counts as a new observation only after this gap
 CST_RIPE_REDUCTION_WORKFLOW = "RIPE_ALLOCATION_REDUCED"
 RIPE_ALLOCATION_DISCREPANCY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
@@ -6690,6 +6691,8 @@ def ripe_reduction_plan(connection: sqlite3.Connection, pool: ResourceRecord, ke
             continue
         if child.source_entity_type not in {"assignment", BULK_UNASSIGNED_FRAGMENT_SOURCE}:
             continue
+        if child.source_entity_type == BULK_UNASSIGNED_FRAGMENT_SOURCE and any(child_net.subnet_of(block) for block in sold):
+            continue  # free space Salam no longer holds: dropped locally, never needs sending first
         reason = ""
         if connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED') LIMIT 1", (child.resource_uuid,)).fetchone():
             reason = "has a CST job waiting or failed"
@@ -6775,7 +6778,12 @@ def detect_ripe_allocation_discrepancies(connection: sqlite3.Connection, allocat
         if existing is not None and str(existing["status"]) == "APPLIED" and str(existing["fingerprint"]) == fingerprint:
             continue
         same = existing is not None and str(existing["fingerprint"]) == fingerprint and str(existing["status"]) not in {"RESOLVED", "APPLIED"}
-        seen_count = (int(existing["seen_count"] or 0) + 1) if same else 1
+        if same:
+            last_seen = parse_iso_datetime(str(existing["last_seen_at"] or ""))
+            new_observation = last_seen is None or (datetime.now(timezone.utc) - last_seen).total_seconds() >= RIPE_DISCREPANCY_MIN_GAP_SECONDS
+            seen_count = int(existing["seen_count"] or 0) + (1 if new_observation else 0)
+        else:
+            seen_count = 1
         confirmed_at = str(existing["confirmed_at"]) if same else ""
         status = ripe_discrepancy_status(detail["blockers"], seen_count, confirmed_at)
         connection.execute(
@@ -6801,65 +6809,84 @@ CST_GETLIR_PAGE_SIZE = 1000
 CST_GETLIR_MAX_PAGES = 50
 
 
-def cst_records_from_response(value: object) -> list[dict]:
-    """Every record (transactionId + ipSubnet) found anywhere in a GetLIR response body."""
-    found: list[dict] = []
+def cst_truthy(value: object) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes"}
 
-    def walk(item: object) -> None:
-        if isinstance(item, dict):
-            if item.get("transactionId") and item.get("ipSubnet"):
-                found.append(item)
-                return
-            for child in item.values():
-                walk(child)
-        elif isinstance(item, list):
-            for child in item:
-                walk(child)
 
-    walk(value)
-    return found
+def cst_getlir_page(body: object) -> tuple[list[dict], dict]:
+    """Records and pagination of one GetLIRData response (CST LIR spec: data.lirDataList and
+    data.pagination {totalRecords, pageCount, hasMoreData}; values may be strings)."""
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=502, detail="Live CST check: GetLIRData response is not JSON")
+    status = body.get("status") if isinstance(body.get("status"), dict) else {}
+    if status and not cst_truthy(status.get("status", "true")):
+        raise HTTPException(status_code=502, detail=f"Live CST check: GetLIRData failed ({status.get('errorCode', '')} {status.get('errorDesc', '')})".strip())
+    data = body.get("data") if isinstance(body.get("data"), dict) else None
+    if data is None or not isinstance(data.get("pagination"), dict) or not isinstance(data.get("lirDataList", []), list):
+        raise HTTPException(status_code=502, detail="Live CST check: GetLIRData response has no data.pagination / data.lirDataList")
+    records = [item for item in data.get("lirDataList") or [] if isinstance(item, dict) and item.get("transactionId") and item.get("ipSubnet")]
+    return records, data["pagination"]
+
+
+def cst_live_status_id(record: dict) -> int | None:
+    status = record.get("assignmentStatus")
+    if isinstance(status, dict):
+        return cst_int_value(status.get("id"))
+    return cst_int_value(record.get("assignmentStatusId"))
 
 
 def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
-    """Pull every GetLIR page now (1000 records per page) until a page returns fewer than 1000 records.
-
-    Required before a RIPE reduction is applied: the change is planned against what CST really holds.
-    Any failed page stops the pull (and the apply)."""
+    """Pull every GetLIRData page now, following data.pagination (hasMoreData / pageCount), 1000 records
+    per page (the API maximum). Required before a RIPE reduction is applied: the change is planned against
+    what CST really holds. Any failed or malformed page stops the pull (and the apply)."""
     config = ensure_cst_config(connection)
     if not config.enabled:
         raise HTTPException(status_code=409, detail="Live CST check needs the CST connection enabled")
-    records: list[dict] = []
-    pages = 0
-    for page_number in range(1, CST_GETLIR_MAX_PAGES + 1):
-        resource = cst_get_lir_page_resource(config, page_number)
-        payload = {
-            "serviceProviderId": cst_int_value(config.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID, cst_int_value(DEFAULT_SERVICE_PROVIDER_ID, 1)),
-            "pageNumber": page_number,
-            "pageSize": CST_GETLIR_PAGE_SIZE,
-        }
-        status, error, response = execute_cst_real_api_job(connection, config, resource, "GET", payload, resource.resource_uuid)
-        if status != "SUCCESS":
-            raise HTTPException(status_code=502, detail=f"Live CST check: GetLIR page {page_number} failed ({error})")
-        body = response.get("body", response) if isinstance(response, dict) else response
-        if isinstance(body, str):
-            try:
-                body = json.loads(body)
-            except ValueError:
-                body = {}
-        page_records = cst_records_from_response(body)
-        records.extend(page_records)
-        pages = page_number
-        if len(page_records) < CST_GETLIR_PAGE_SIZE:
-            break
-    else:
-        raise HTTPException(status_code=502, detail=f"Live CST check: more than {CST_GETLIR_MAX_PAGES} GetLIR pages; raise the limit")
+    if not config.get_enabled:
+        raise HTTPException(status_code=409, detail="Live CST check needs GetLIR enabled in the CST settings")
+    if not CST_PENDING_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A CST push is running; apply when it has finished")
+    try:
+        delay = cst_rate_limit_delay_seconds(config)
+        records: list[dict] = []
+        pages = 0
+        total_reported = None
+        for page_number in range(1, CST_GETLIR_MAX_PAGES + 1):
+            if page_number > 1 and delay > 0:
+                time.sleep(delay)
+            resource = cst_get_lir_page_resource(config, page_number)
+            payload = {"pageNumber": page_number, "pageSize": CST_GETLIR_PAGE_SIZE}
+            status, error, response = execute_cst_real_api_job(connection, config, resource, "GET", payload, resource.resource_uuid)
+            if status != "SUCCESS":
+                raise HTTPException(status_code=502, detail=f"Live CST check: GetLIR page {page_number} failed ({error})")
+            body = response.get("body", response) if isinstance(response, dict) else response
+            page_records, pagination = cst_getlir_page(body)
+            records.extend(page_records)
+            pages = page_number
+            total_reported = cst_int_value(pagination.get("totalRecords"))
+            page_count = cst_int_value(pagination.get("pageCount")) or 0
+            if not cst_truthy(pagination.get("hasMoreData", "false")) and (not page_count or page_number >= page_count):
+                break
+        else:
+            raise HTTPException(status_code=502, detail=f"Live CST check: more than {CST_GETLIR_MAX_PAGES} GetLIR pages; raise the limit")
+        if total_reported is not None and total_reported != len(records):
+            raise HTTPException(status_code=502, detail=f"Live CST check: CST reported {total_reported} records but {len(records)} were read")
+    finally:
+        CST_PENDING_PUSH_LOCK.release()
     record_audit(connection, "CST Live Records Pulled", "cst_getlir", "all-pages", "", json.dumps({"pages": pages, "records": len(records)}))
     return {"pages": pages, "records": records}
 
 
-def ripe_pool_live_mismatches(connection: sqlite3.Connection, pool_net: IPv4Network, detail: dict, live: dict) -> list[str]:
-    """Compare the pool-level CST records (pool, free blocks, internal) with live CST. Business and
-    individual assignments are not compared: the reduction never changes them."""
+def ripe_pool_live_mismatches(connection: sqlite3.Connection, pool_net: IPv4Network, detail: dict, live: dict) -> tuple[list[str], int]:
+    """Compare the pool's CST records with live CST. Pool-level records (pool, free blocks, internal) must
+    match exactly; business and individual records known locally are not compared (the reduction never
+    changes them). Any live record in the pool the local LIR does not know blocks, whatever its status:
+    the plan's SendLIR would overlap it. Returns (mismatches, number of records compared)."""
     business = {3, 4}
     local = {record["transactionId"]: record for record in detail.get("cst_records", [])}
     live_in_pool: dict[str, dict] = {}
@@ -6869,21 +6896,22 @@ def ripe_pool_live_mismatches(connection: sqlite3.Connection, pool_net: IPv4Netw
         except HTTPException:
             continue
         if network.overlaps(pool_net):
-            live_in_pool[str(record.get("transactionId"))] = {"cidr": str(network), "status": cst_int_value(record.get("assignmentStatusId"))}
+            live_in_pool[str(record.get("transactionId"))] = {"cidr": str(network), "status": cst_live_status_id(record)}
     mismatches: list[str] = []
+    compared = 0
     for transaction_id, record in local.items():
-        status_id = cst_recorded_assignment_status(connection, transaction_id)
-        if status_id in business:
+        if cst_recorded_assignment_status(connection, transaction_id) in business:
             continue
+        compared += 1
         live_record = live_in_pool.get(transaction_id)
         if live_record is None:
             mismatches.append(f"CST no longer holds {record['cidr']} ({transaction_id})")
         elif live_record["cidr"] != record["cidr"]:
             mismatches.append(f"CST holds {transaction_id} as {live_record['cidr']}, not {record['cidr']}")
     for transaction_id, live_record in live_in_pool.items():
-        if transaction_id not in local and live_record["status"] not in business:
-            mismatches.append(f"CST holds {live_record['cidr']} ({transaction_id}) that the local LIR does not know")
-    return mismatches
+        if transaction_id not in local:
+            mismatches.append(f"CST holds {live_record['cidr']} ({transaction_id}, status {live_record['status']}) that the local LIR does not know")
+    return mismatches, compared
 
 
 def discovered_root_pools(config_row: sqlite3.Row) -> RipeDiscoveryResponse:
@@ -6986,8 +7014,11 @@ def discovered_root_pools(config_row: sqlite3.Row) -> RipeDiscoveryResponse:
         if str(values.get("status", "")).strip().upper() == RIPE_KEPT_STATUS
         for network in summarize_address_range(IPv4Address(start), IPv4Address(end))
     ]
+    # Only judge pools on a complete RIPE answer: a failed maintainer query would make healthy pools
+    # look sold (ALLOCATED PA objects are usually only reachable through mnt-lower).
+    ripe_complete = not any("failed" in message.lower() or "did not complete" in message.lower() for message in (mnt_by_message, mnt_lower_message))
     with connect() as connection:
-        discrepancies = detect_ripe_allocation_discrepancies(connection, allocated_pa)
+        discrepancies = detect_ripe_allocation_discrepancies(connection, allocated_pa if ripe_complete else [])
     sold_networks = [normalize_network(cidr) for item in discrepancies if item.status != "APPLIED" for cidr in item.sold]
     hidden = 0
     if sold_networks:
@@ -8152,13 +8183,15 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
             connection.execute("UPDATE ripe_allocation_discrepancies SET detail_json = ? WHERE id = ?", (json.dumps(detail), discrepancy_id))
             connection.commit()
             raise HTTPException(status_code=409, detail="CST records changed since the review; check the updated plan and apply again")
-        live = cst_fetch_all_live_records(connection)
-        mismatches = ripe_pool_live_mismatches(connection, normalize_network(pool_resource.cidr), detail, live)
+        # Own connection: the pull's token refresh and audit commit on their own, and this connection has
+        # only read so far, so no write lock is held while CST pages are fetched.
+        with connect() as live_connection:
+            live = cst_fetch_all_live_records(live_connection)
+        mismatches, verified = ripe_pool_live_mismatches(connection, normalize_network(pool_resource.cidr), detail, live)
         if mismatches:
             connection.execute("UPDATE ripe_allocation_discrepancies SET message = ? WHERE id = ?", ("Live CST check failed: " + "; ".join(mismatches[:10]), discrepancy_id))
             connection.commit()
             raise HTTPException(status_code=409, detail="Live CST check failed: " + "; ".join(mismatches[:5]))
-        verified = len(detail["cst_records"])
 
         # --- local: replace the pool by its kept parts
         old_pool_row = connection.execute("SELECT * FROM pools WHERE id = ?", (pool_resource.source_entity_id,)).fetchone()
@@ -8176,7 +8209,20 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
             connection.execute("DELETE FROM pools WHERE id = ?", (old_pool_row["id"],))
         timestamp = now_iso()
         new_pools: list[tuple[IPv4Network, ResourceRecord]] = []
+        existing_subpools = {
+            normalize_network(child.cidr): child for child in children if child.source_entity_type == "pool"
+        }
         for network in kept:
+            if network in existing_subpools:
+                # A sub-pool already covers exactly this kept part: it becomes the kept pool (no duplicate CIDR).
+                promoted = existing_subpools[network]
+                connection.execute(
+                    "UPDATE ip_resources SET cidr_role = 'ROOT_POOL', root_pool_uuid = resource_uuid, parent_resource_uuid = '', parent_version_uuid = '' WHERE resource_uuid = ?",
+                    (promoted.resource_uuid,),
+                )
+                connection.execute("UPDATE pools SET source_system = ?, last_audit_at = ? WHERE id = ?", (RIPE_DISCOVERY_SOURCE_SYSTEM, timestamp, promoted.source_entity_id))
+                new_pools.append((network, resource_from_row(connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (promoted.resource_uuid,)).fetchone())))
+                continue
             name = (old_pool.name if old_pool else "RIPE Root Pool") + (f" {network}" if len(kept) > 1 or network != normalize_network(pool_resource.cidr) else "")
             pool = pool_from_network(network, name, (old_pool.region if old_pool else "SA") or "SA", "RIPE")
             data = pool.model_dump()
@@ -8244,7 +8290,7 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
         message = (
             f"Pool {pool_resource.cidr} replaced by {', '.join(str(n) for n in kept) or 'nothing (fully sold)'}; "
             f"CST chain: {', '.join(f'{op} {res.cidr}' for res, op in operations) or 'none'}"
-            + f"; live CST check: {live['pages']} GetLIR page(s), {len(live['records'])} record(s), {verified} pool-level record(s) matched"
+            + f"; live CST check: {live['pages']} GetLIR page(s), {len(live['records'])} record(s), {verified} pool-level record(s) compared and matched"
         )
         connection.execute(
             "UPDATE ripe_allocation_discrepancies SET status = 'APPLIED', applied_at = ?, batch_id = ?, message = ?, detail_json = ? WHERE id = ?",

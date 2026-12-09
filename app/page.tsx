@@ -2440,7 +2440,7 @@ function ResourceRegistry(props: {
         />
       ) : null}
       {activeRegistryPanel === "lir-discovery" && props.ripeDiscoveryResult ? (
-        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? []} />
+        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? NO_RIPE_DISCREPANCIES} />
       ) : null}
 
       {activeRegistryPanel === "ripe-worklist" ? (
@@ -2473,6 +2473,8 @@ function RegistryPanelButton({ active, disabled = false, icon, label, onClick }:
     </button>
   );
 }
+const NO_RIPE_DISCREPANCIES: RipeAllocationDiscrepancy[] = [];
+
 const RIPE_DISCREPANCY_STATUS_LABEL: Record<string, string> = {
   PENDING_CONFIRMATION: "Seen once: confirm or rediscover",
   READY: "Ready to apply",
