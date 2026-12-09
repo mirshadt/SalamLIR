@@ -438,7 +438,7 @@ export type RipeAllocationDiscrepancy = {
   pool_cidr: string;
   pool_uuid: string;
   case_type: "WHOLE_POOL" | "SUBNETTED" | "FULLY_SOLD" | string;
-  status: "PENDING_CONFIRMATION" | "READY" | "BLOCKED" | "APPLIED" | "RESOLVED" | string;
+  status: "PENDING_CONFIRMATION" | "READY" | "BLOCKED" | "APPLYING" | "APPLIED" | "RESOLVED" | string;
   kept: string[];
   sold: string[];
   cst_records: Array<{ cidr: string; transactionId: string; part: string; cstStatus: string }>;
@@ -459,6 +459,11 @@ export type RipeDiscoveryResponse = {
   message: string;
   discrepancies?: RipeAllocationDiscrepancy[];
 };
+
+export async function getRipeAllocationDiscrepancies() {
+  const { data } = await api.get<RipeAllocationDiscrepancy[]>("/ripe/allocation-discrepancies");
+  return data;
+}
 
 export async function confirmRipeAllocationDiscrepancy(id: string) {
   const { data } = await api.post<RipeAllocationDiscrepancy>(`/ripe/allocation-discrepancies/${id}/confirm`);

@@ -5667,6 +5667,8 @@ def init_db() -> None:
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
         connection.executescript(RIPE_ALLOCATION_DISCREPANCY_SCHEMA)
+        if "counted_at" not in {row["name"] for row in connection.execute("PRAGMA table_info(ripe_allocation_discrepancies)").fetchall()}:
+            connection.execute("ALTER TABLE ripe_allocation_discrepancies ADD COLUMN counted_at TEXT NOT NULL DEFAULT ''")
         bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
         for column in ("csv_text", "options_json", "parent_batch_id"):
             if column not in bulk_columns:
@@ -5939,7 +5941,8 @@ CST_ALREADY_APPLIED_PREFIX = "Already applied in CST"
 # Only these NOT_REQUIRED jobs are taken out of batches: steps replaced by the termination rule, by a
 # newer migration batch, or already applied. Other NOT_REQUIRED history (e.g. private ranges) stays.
 CST_BATCH_DELETED_NOTE = "Removed: batch deleted from the CST Sync Monitor"
-CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE)
+CST_RIPE_REDUCED_NOTE = "Not required: RIPE allocation reduced"
+CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE, CST_RIPE_REDUCED_NOTE)
 
 
 def reconcile_cst_ledger_status(connection: sqlite3.Connection) -> dict[str, int]:
@@ -6594,6 +6597,7 @@ def query_ripe_objects_by_inverse(config_row: sqlite3.Row, inverse_attribute: st
 RIPE_KEPT_STATUS = "ALLOCATED PA"
 RIPE_DISCREPANCY_CONFIRM_RUNS = 2
 RIPE_DISCREPANCY_MIN_GAP_SECONDS = 3600  # a repeat sighting counts as a new observation only after this gap
+RIPE_DISCREPANCY_MAX_AGE_SECONDS = 24 * 3600  # Apply needs RIPE evidence at most this old
 CST_RIPE_REDUCTION_WORKFLOW = "RIPE_ALLOCATION_REDUCED"
 RIPE_ALLOCATION_DISCREPANCY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
@@ -6608,6 +6612,7 @@ CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
   first_seen_at TEXT NOT NULL DEFAULT '',
   last_seen_at TEXT NOT NULL DEFAULT '',
   confirmed_at TEXT NOT NULL DEFAULT '',
+  counted_at TEXT NOT NULL DEFAULT '',
   applied_at TEXT NOT NULL DEFAULT '',
   batch_id TEXT NOT NULL DEFAULT '',
   message TEXT NOT NULL DEFAULT ''
@@ -6692,7 +6697,11 @@ def ripe_reduction_plan(connection: sqlite3.Connection, pool: ResourceRecord, ke
         if child.source_entity_type not in {"assignment", BULK_UNASSIGNED_FRAGMENT_SOURCE}:
             continue
         if child.source_entity_type == BULK_UNASSIGNED_FRAGMENT_SOURCE and any(child_net.subnet_of(block) for block in sold):
-            continue  # free space Salam no longer holds: dropped locally, never needs sending first
+            # Free space Salam no longer holds: dropped locally, never needs sending first. Its waiting or
+            # failed jobs are dropped on Apply; only a job running right now blocks.
+            if connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status = 'RUNNING' LIMIT 1", (child.resource_uuid,)).fetchone():
+                blockers.append(f"{child.cidr} has a CST job running; wait for it to finish")
+            continue
         reason = ""
         if connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'RUNNING', 'FAILED', 'BLOCKED') LIMIT 1", (child.resource_uuid,)).fetchone():
             reason = "has a CST job waiting or failed"
@@ -6775,31 +6784,38 @@ def detect_ripe_allocation_discrepancies(connection: sqlite3.Connection, allocat
         found_ids.add(discrepancy_id)
         fingerprint = json.dumps([detail["kept"], detail["sold"]])
         existing = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+        if existing is not None and str(existing["status"]) == "APPLYING":
+            continue
         if existing is not None and str(existing["status"]) == "APPLIED" and str(existing["fingerprint"]) == fingerprint:
             continue
         same = existing is not None and str(existing["fingerprint"]) == fingerprint and str(existing["status"]) not in {"RESOLVED", "APPLIED"}
         if same:
-            last_seen = parse_iso_datetime(str(existing["last_seen_at"] or ""))
-            new_observation = last_seen is None or (datetime.now(timezone.utc) - last_seen).total_seconds() >= RIPE_DISCREPANCY_MIN_GAP_SECONDS
+            # The gap is measured from the sighting that was last counted, not from the last run, so
+            # frequent runs cannot keep pushing the second observation away.
+            counted = parse_iso_datetime(str(existing["counted_at"] or existing["first_seen_at"] or ""))
+            new_observation = counted is None or (datetime.now(timezone.utc) - counted).total_seconds() >= RIPE_DISCREPANCY_MIN_GAP_SECONDS
             seen_count = int(existing["seen_count"] or 0) + (1 if new_observation else 0)
+            counted_at = timestamp if new_observation else str(existing["counted_at"] or existing["first_seen_at"] or timestamp)
         else:
             seen_count = 1
+            counted_at = timestamp
         confirmed_at = str(existing["confirmed_at"]) if same else ""
         status = ripe_discrepancy_status(detail["blockers"], seen_count, confirmed_at)
         connection.execute(
             """
             INSERT INTO ripe_allocation_discrepancies (id, pool_cidr, pool_uuid, fingerprint, case_type, status, detail_json, seen_count,
-              first_seen_at, last_seen_at, confirmed_at, applied_at, batch_id, message)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '')
+              first_seen_at, last_seen_at, confirmed_at, counted_at, applied_at, batch_id, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '')
             ON CONFLICT(id) DO UPDATE SET pool_uuid = excluded.pool_uuid, fingerprint = excluded.fingerprint, case_type = excluded.case_type,
               status = excluded.status, detail_json = excluded.detail_json, seen_count = excluded.seen_count,
               first_seen_at = CASE WHEN ? THEN ripe_allocation_discrepancies.first_seen_at ELSE excluded.first_seen_at END,
-              last_seen_at = excluded.last_seen_at, confirmed_at = excluded.confirmed_at, applied_at = '', batch_id = '', message = ''
+              last_seen_at = excluded.last_seen_at, confirmed_at = excluded.confirmed_at, counted_at = excluded.counted_at,
+              applied_at = '', batch_id = '', message = ''
             """,
             (discrepancy_id, str(pool_net), pool.resource_uuid, fingerprint, detail["case_type"], status, json.dumps(detail), seen_count,
-             timestamp, timestamp, confirmed_at, 1 if same else 0),
+             timestamp, timestamp, confirmed_at, counted_at, 1 if same else 0),
         )
-    for row in connection.execute("SELECT id FROM ripe_allocation_discrepancies WHERE status NOT IN ('APPLIED', 'RESOLVED')").fetchall():
+    for row in connection.execute("SELECT id FROM ripe_allocation_discrepancies WHERE status NOT IN ('APPLIED', 'RESOLVED', 'APPLYING')").fetchall():
         if str(row["id"]) not in found_ids:
             connection.execute("UPDATE ripe_allocation_discrepancies SET status = 'RESOLVED', message = ? WHERE id = ?", (f"No longer detected on {timestamp[:10]}", str(row["id"])))
     return [ripe_discrepancy_from_row(row) for row in connection.execute("SELECT * FROM ripe_allocation_discrepancies ORDER BY pool_cidr").fetchall()]
@@ -6829,8 +6845,9 @@ def cst_getlir_page(body: object) -> tuple[list[dict], dict]:
     data = body.get("data") if isinstance(body.get("data"), dict) else None
     if data is None or not isinstance(data.get("pagination"), dict) or not isinstance(data.get("lirDataList", []), list):
         raise HTTPException(status_code=502, detail="Live CST check: GetLIRData response has no data.pagination / data.lirDataList")
-    records = [item for item in data.get("lirDataList") or [] if isinstance(item, dict) and item.get("transactionId") and item.get("ipSubnet")]
-    return records, data["pagination"]
+    raw = data.get("lirDataList") or []
+    records = [item for item in raw if isinstance(item, dict) and item.get("transactionId") and item.get("ipSubnet")]
+    return records, data["pagination"], len(raw)
 
 
 def cst_live_status_id(record: dict) -> int | None:
@@ -6856,17 +6873,20 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
         records: list[dict] = []
         pages = 0
         total_reported = None
+        items_read = 0
         for page_number in range(1, CST_GETLIR_MAX_PAGES + 1):
             if page_number > 1 and delay > 0:
                 time.sleep(delay)
             resource = cst_get_lir_page_resource(config, page_number)
             payload = {"pageNumber": page_number, "pageSize": CST_GETLIR_PAGE_SIZE}
             status, error, response = execute_cst_real_api_job(connection, config, resource, "GET", payload, resource.resource_uuid)
+            connection.commit()  # a token refresh writes: never keep a transaction open across CST calls
             if status != "SUCCESS":
                 raise HTTPException(status_code=502, detail=f"Live CST check: GetLIR page {page_number} failed ({error})")
             body = response.get("body", response) if isinstance(response, dict) else response
-            page_records, pagination = cst_getlir_page(body)
+            page_records, pagination, raw_count = cst_getlir_page(body)
             records.extend(page_records)
+            items_read += raw_count
             pages = page_number
             total_reported = cst_int_value(pagination.get("totalRecords"))
             page_count = cst_int_value(pagination.get("pageCount")) or 0
@@ -6874,12 +6894,12 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
                 break
         else:
             raise HTTPException(status_code=502, detail=f"Live CST check: more than {CST_GETLIR_MAX_PAGES} GetLIR pages; raise the limit")
-        if total_reported is not None and total_reported != len(records):
-            raise HTTPException(status_code=502, detail=f"Live CST check: CST reported {total_reported} records but {len(records)} were read")
+        if total_reported is not None and total_reported != items_read:
+            raise HTTPException(status_code=502, detail=f"Live CST check: CST reported {total_reported} records but {items_read} were read")
     finally:
         CST_PENDING_PUSH_LOCK.release()
     record_audit(connection, "CST Live Records Pulled", "cst_getlir", "all-pages", "", json.dumps({"pages": pages, "records": len(records)}))
-    return {"pages": pages, "records": records}
+    return {"pages": pages, "records": records, "incomplete_items": items_read - len(records)}
 
 
 def ripe_pool_live_mismatches(connection: sqlite3.Connection, pool_net: IPv4Network, detail: dict, live: dict) -> tuple[list[str], int]:
@@ -7038,7 +7058,8 @@ def discovered_root_pools(config_row: sqlite3.Row) -> RipeDiscoveryResponse:
         discrepancies=discrepancies,
         message=f"{mnt_by_message}; {mnt_lower_message}. Merged and de-duplicated maintainer inetnum objects, sorted largest ranges first, then retained {len(rows)} RIPE root pools after containment filtering for maintainer {maintainer}."
         + (f" {open_count} local pool(s) hold space RIPE no longer allocates to Salam (see RIPE allocation discrepancies)" if open_count else "")
-        + (f"; {hidden} sold range(s) hidden." if hidden else ("." if open_count else "")),
+        + (f"; {hidden} sold range(s) hidden." if hidden else ("." if open_count else ""))
+        + ("" if ripe_complete else " RIPE answer incomplete (a maintainer query failed): allocation discrepancies were NOT re-evaluated; the findings shown are from an earlier run."),
     )
 
 
@@ -8143,7 +8164,7 @@ def confirm_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDi
         row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
-        if str(row["status"]) in {"APPLIED", "RESOLVED"}:
+        if str(row["status"]) in {"APPLIED", "RESOLVED", "APPLYING"}:
             raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}")
         timestamp = now_iso()
         detail = json.loads(str(row["detail_json"] or "{}"))
@@ -8153,8 +8174,36 @@ def confirm_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDi
         return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
 
 
-@app.post("/ripe/allocation-discrepancies/{discrepancy_id}/apply", response_model=RipeAllocationDiscrepancy)
-def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDiscrepancy:
+@app.post("/ripe/allocation-discrepancies/{discrepancy_id}/apply", response_model=RipeAllocationDiscrepancy, status_code=202)
+def start_ripe_allocation_apply(discrepancy_id: str, background_tasks: BackgroundTasks) -> RipeAllocationDiscrepancy:
+    """Apply in the background: the full live CST check pages through GetLIR with pacing, which can take
+    longer than a web request may last. The row shows APPLYING until it is APPLIED (or back to its
+    previous status with the reason in its message)."""
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
+        if str(row["status"]) != "READY":
+            raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}; only READY discrepancies can be applied")
+        connection.execute("UPDATE ripe_allocation_discrepancies SET status = 'APPLYING', message = ? WHERE id = ?", ("Applying: live CST check in progress", discrepancy_id))
+    background_tasks.add_task(run_ripe_allocation_apply, discrepancy_id)
+    with connect() as connection:
+        return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
+
+
+def run_ripe_allocation_apply(discrepancy_id: str) -> None:
+    try:
+        apply_ripe_allocation_discrepancy(discrepancy_id, already_claimed=True)
+    except Exception as exc:  # the reason is kept on the row; the row goes back to READY unless set otherwise
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        with connect() as connection:
+            connection.execute(
+                "UPDATE ripe_allocation_discrepancies SET status = CASE WHEN status = 'APPLYING' THEN 'READY' ELSE status END, message = ? WHERE id = ?",
+                (f"Apply stopped: {detail}"[:2000], discrepancy_id),
+            )
+
+
+def apply_ripe_allocation_discrepancy(discrepancy_id: str, already_claimed: bool = False) -> RipeAllocationDiscrepancy:
     """Bring the local LIR and CST in line with RIPE for one reduced pool.
 
     Locally the pool is replaced by its kept parts (children re-linked; free blocks in the sold part
@@ -8165,8 +8214,11 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
         row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
-        if str(row["status"]) != "READY":
+        if str(row["status"]) != ("APPLYING" if already_claimed else "READY"):
             raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}; only READY discrepancies can be applied")
+        last_seen = parse_iso_datetime(str(row["last_seen_at"] or ""))
+        if last_seen is None or (datetime.now(timezone.utc) - last_seen).total_seconds() > RIPE_DISCREPANCY_MAX_AGE_SECONDS:
+            raise HTTPException(status_code=409, detail="RIPE evidence is older than 24 hours; run Discover RIPE Pools again before applying")
         stored = json.loads(str(row["detail_json"] or "{}"))
         pool_row = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (str(row["pool_uuid"]),)).fetchone()
         if pool_row is None:
@@ -8220,7 +8272,13 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
                     "UPDATE ip_resources SET cidr_role = 'ROOT_POOL', root_pool_uuid = resource_uuid, parent_resource_uuid = '', parent_version_uuid = '' WHERE resource_uuid = ?",
                     (promoted.resource_uuid,),
                 )
-                connection.execute("UPDATE pools SET source_system = ?, last_audit_at = ? WHERE id = ?", (RIPE_DISCOVERY_SOURCE_SYSTEM, timestamp, promoted.source_entity_id))
+                promoted_tags = connection.execute("SELECT tags FROM pools WHERE id = ?", (promoted.source_entity_id,)).fetchone()
+                connection.execute(
+                    "UPDATE pools SET source_system = ?, last_audit_at = ?, tags = ? WHERE id = ?",
+                    (RIPE_DISCOVERY_SOURCE_SYSTEM, timestamp, update_tag_string(str(promoted_tags["tags"] or "") if promoted_tags else "", {
+                        "source": "RIPE", "pool_type": "Allocated Pool", "ripe_status": RIPE_KEPT_STATUS, "ripe_discovery_presence": "Current", "reduced_from": pool_resource.cidr,
+                    }), promoted.source_entity_id),
+                )
                 new_pools.append((network, resource_from_row(connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (promoted.resource_uuid,)).fetchone())))
                 continue
             name = (old_pool.name if old_pool else "RIPE Root Pool") + (f" {network}" if len(kept) > 1 or network != normalize_network(pool_resource.cidr) else "")
@@ -8237,6 +8295,7 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
             insert_pool(connection, pool)
             new_pools.append((network, sync_pool_resource(connection, pool)))
         connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (pool_resource.resource_uuid,))
+        removed_uuids: list[str] = [pool_resource.resource_uuid]
         for child in children:
             child_net = normalize_network(child.cidr)
             target = next((resource for network, resource in new_pools if child_net.subnet_of(network)), None)
@@ -8248,6 +8307,7 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
                     connection.execute("DELETE FROM pools WHERE id = ?", (child.source_entity_id,))
                 connection.execute("DELETE FROM assignment_details WHERE resource_uuid = ?", (child.resource_uuid,))
                 connection.execute("DELETE FROM ip_resources WHERE resource_uuid = ?", (child.resource_uuid,))
+                removed_uuids.append(child.resource_uuid)
                 continue
             if child.source_entity_type == "pool":
                 continue  # a sub-pool in the kept part stays as it is (its own root)
@@ -8255,6 +8315,13 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str) -> RipeAllocationDisc
                 "UPDATE ip_resources SET root_pool_uuid = ?, parent_resource_uuid = CASE WHEN parent_resource_uuid = ? THEN ? ELSE parent_resource_uuid END WHERE resource_uuid = ?",
                 (target.resource_uuid, pool_resource.resource_uuid, target.resource_uuid, child.resource_uuid),
             )
+        # Waiting or failed jobs of subnets removed locally (sold space, the old pool) must never be sent.
+        marks = ",".join("?" for _ in removed_uuids)
+        connection.execute(
+            f"UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid IN ({marks}) AND status IN ('PENDING', 'FAILED', 'BLOCKED')",
+            (f"{CST_RIPE_REDUCED_NOTE}: {pool_resource.cidr} no longer allocated to Salam", timestamp, *removed_uuids),
+        )
+        remove_not_required_cst_jobs(connection)
         materialize_bulk_unassigned_fragments(connection)
 
         # --- CST: one ordered chain

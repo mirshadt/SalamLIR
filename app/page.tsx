@@ -65,6 +65,7 @@ import {
   getAuditEvents,
   getBulkBatches,
   confirmRipeAllocationDiscrepancy,
+  getRipeAllocationDiscrepancies,
   applyRipeAllocationDiscrepancy,
   type RipeAllocationDiscrepancy,
   resubmitFailedBulkRows,
@@ -2478,6 +2479,7 @@ const NO_RIPE_DISCREPANCIES: RipeAllocationDiscrepancy[] = [];
 const RIPE_DISCREPANCY_STATUS_LABEL: Record<string, string> = {
   PENDING_CONFIRMATION: "Seen once: confirm or rediscover",
   READY: "Ready to apply",
+  APPLYING: "Applying…",
   BLOCKED: "Blocked",
   APPLIED: "Applied",
   RESOLVED: "No longer detected",
@@ -2504,9 +2506,26 @@ function RipeAllocationDiscrepancies({ items }: { items: RipeAllocationDiscrepan
     }
     setBusyId(row.id);
     try {
-      const updated = action === "confirm" ? await confirmRipeAllocationDiscrepancy(row.id) : await applyRipeAllocationDiscrepancy(row.id);
-      replace(updated);
-      setMessage(action === "confirm" ? `${row.pool_cidr} confirmed: ${updated.status}` : updated.message);
+      if (action === "confirm") {
+        const updated = await confirmRipeAllocationDiscrepancy(row.id);
+        replace(updated);
+        setMessage(`${row.pool_cidr} confirmed: ${updated.status}`);
+      } else {
+        // Apply runs in the background (full live CST check); follow it until it settles.
+        replace(await applyRipeAllocationDiscrepancy(row.id));
+        setMessage(`${row.pool_cidr}: applying (live CST check in progress)…`);
+        let current: RipeAllocationDiscrepancy | undefined;
+        for (let attempt = 0; attempt < 400; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 3000));
+          const all = await getRipeAllocationDiscrepancies();
+          current = all.find((item) => item.id === row.id);
+          if (current && current.status !== "APPLYING") break;
+        }
+        if (current) {
+          replace(current);
+          setMessage(`${row.pool_cidr}: ${current.message || current.status}`);
+        }
+      }
     } catch (error) {
       const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
       setMessage(`${row.pool_cidr}: ${detail || (error instanceof Error ? error.message : String(error))}`);

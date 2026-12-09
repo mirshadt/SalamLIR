@@ -143,7 +143,8 @@ class RipeAllocationReductionTest(unittest.TestCase):
 
     def age_sightings(self, hours: int = 2):
         with app.connect() as connection:
-            connection.execute("UPDATE ripe_allocation_discrepancies SET last_seen_at = ?", ((app.datetime.now(app.timezone.utc) - app.timedelta(hours=hours)).isoformat(),))
+            earlier = (app.datetime.now(app.timezone.utc) - app.timedelta(hours=hours)).isoformat()
+            connection.execute("UPDATE ripe_allocation_discrepancies SET last_seen_at = ?, counted_at = ?", (earlier, earlier))
 
     def discover_twice(self):
         """Two separate observations: the second run comes more than an hour after the first."""
@@ -360,6 +361,89 @@ class RipeAllocationReductionTest(unittest.TestCase):
         app.confirm_ripe_allocation_discrepancy(finding.id)
         app.apply_ripe_allocation_discrepancy(finding.id)
         self.assertEqual(self.local_pools(), ["93.191.104.0/22"], "one pool, not a duplicate CIDR")
+
+    def test_frequent_runs_do_not_push_the_second_observation_away(self):
+        self.pool("93.191.104.0/21")
+        self.discover()
+        two_hours_ago = (app.datetime.now(app.timezone.utc) - app.timedelta(hours=2)).isoformat()
+        ten_minutes_ago = (app.datetime.now(app.timezone.utc) - app.timedelta(minutes=10)).isoformat()
+        with app.connect() as connection:  # counted 2 h ago, but runs every 30 min kept last_seen recent
+            connection.execute("UPDATE ripe_allocation_discrepancies SET counted_at = ?, last_seen_at = ?", (two_hours_ago, ten_minutes_ago))
+        self.assertEqual(self.finding(self.discover(), "93.191.104.0/21").status, "READY")
+
+    def test_waiting_job_of_sold_free_block_is_dropped_on_apply(self):
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Internal", internal=True)
+        self.send_everything_in("217.26.128.0/21")
+        with app.connect() as connection:
+            sold_block = app.find_resource_by_cidr(connection, "217.26.132.0/22")
+            queued = app.create_cst_sync_jobs(connection, [(sold_block, "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)[0]
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        self.assertNotEqual(finding.status, "BLOCKED", finding.blockers)
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        with app.connect() as connection:
+            left = connection.execute("SELECT status FROM cst_sync_jobs WHERE id = ?", (queued.id,)).fetchone()
+        self.assertIsNone(left, "the queued job of sold space is removed, never sent")
+
+    def test_stale_ripe_evidence_is_refused(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        self.age_sightings(hours=30)
+        with self.assertRaises(app.HTTPException) as caught:
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertIn("older than 24 hours", caught.exception.detail)
+
+    def test_total_records_counts_incomplete_items(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        self.live_extra = [{"transactionId": "no-subnet", "assignmentStatus": {"id": "1"}}]  # incomplete item elsewhere in CST
+        self.assertEqual(app.apply_ripe_allocation_discrepancy(finding.id).status, "APPLIED")
+
+    def test_promoted_sub_pool_gets_ripe_tags(self):
+        self.pool("93.191.104.0/21")
+        with app.connect() as connection:
+            sub = app.pool_from_network(ip_network("93.191.104.0/22"), "Existing sub pool", "Central", "API")
+            app.insert_pool(connection, sub)
+            app.sync_pool_resource(connection, sub)
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        with app.connect() as connection:
+            tags = connection.execute("SELECT tags FROM pools WHERE cidr = '93.191.104.0/22'").fetchone()[0]
+        self.assertEqual(app.tag_value(tags, "ripe_status"), "ALLOCATED PA")
+
+    def test_apply_runs_in_background_and_reports_failures(self):
+        from fastapi import BackgroundTasks
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        tasks = BackgroundTasks()
+        started = app.start_ripe_allocation_apply(finding.id, tasks)
+        self.assertEqual(started.status, "APPLYING")
+        with self.assertRaises(app.HTTPException):
+            app.confirm_ripe_allocation_discrepancy(finding.id)  # not while applying
+        self.live_hidden = {finding.cst_records[0]["transactionId"]}  # live CST differs: the run stops
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "READY")
+        self.assertIn("Apply stopped", row.message)
+        self.live_hidden = set()
+        tasks = BackgroundTasks()
+        app.start_ripe_allocation_apply(finding.id, tasks)
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "APPLIED", row.message)
+
+    def test_incomplete_ripe_answer_is_reported(self):
+        self.pool("93.191.104.0/21")
+        original = app.query_ripe_objects_by_inverse
+        app.query_ripe_objects_by_inverse = lambda row, attr, mnt, include_no_referenced=True: ([], "mnt-lower query failed: timeout") if attr == "mnt-lower" else original(row, attr, mnt, include_no_referenced)
+        self.assertIn("NOT re-evaluated", self.discover().message)
 
     def test_empty_ripe_answer_changes_nothing(self):
         self.pool("93.191.104.0/21")
