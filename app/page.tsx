@@ -895,6 +895,9 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
   // Several Siebel rows can match one (LIKE) service ID: the user picks one before the form is filled.
   const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
+  useEffect(() => {
+    if (assignmentForm.assignment_target_type !== "business_customer") setSiebelMatches((current) => (current.length ? [] : current));
+  }, [assignmentForm.assignment_target_type]);
   const [poolAssignmentDraft, setPoolAssignmentDraft] = useState<PoolAssignmentDraft>({ selectionMode: "subnet", parentPoolId: "", poolSearch: "", startIp: "", endIp: "", prefix: "24" });
   const [reservationForm, setReservationForm] = useState({ cidr: "5.42.225.0/24", purpose: "Enterprise Expansion", requestedBy: "", expiryDate: "", notes: "" });
   const [splitForm, setSplitForm] = useState({ poolId: "", search: "", prefix: "24", direction: "start" as PartitionDirection });
@@ -1287,6 +1290,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     try {
       payload = buildAssignmentPayload(assignmentForm, poolAssignmentDraft, resources);
       const { data } = await api.post<Assignment>("/assignments", payload);
+      setSiebelMatches([]);
       refresh();
       setNotice({
         title: "Assignment Created",
@@ -1738,7 +1742,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                 poolDraft={poolAssignmentDraft}
                 onForm={setAssignmentForm}
                 onPoolDraft={setPoolAssignmentDraft}
-                onAssign={() => setConfirm({
+                onAssign={() => siebelChoicePending(siebelMatches, assignmentForm) ? setNotice({ title: "Choose Siebel Row", detail: "Several Siebel rows match this service ID. Choose one before creating the assignment." }) : setConfirm({
                   title: "Create assignment",
                   detail: `Assign ${assignmentPreviewCidr(assignmentForm, poolAssignmentDraft, resources)} to ${assignmentForm.customer_name || assignmentForm.internal_application_name}?`,
                   action: () => { void submitAssignment(); }
@@ -1803,36 +1807,29 @@ ${errorMessage(error)}`
                   void assignmentsQuery.refetch();
                   void registryAssignmentsQuery.refetch();
                   void poolsQuery.refetch();
-                  setNotice({ title: "BSS Delta Sync", detail: `${data.message}: ${data.updated} updated, ${data.unchanged} unchanged, ${data.failed} failed.` });
+                  setNotice({ title: "BSS Delta Sync", detail: `${data.message}. ${data.updated} updated, ${data.unchanged} unchanged, ${data.ambiguous ?? 0} ambiguous (skipped), ${data.failed} failed.` });
                 })}
                 siebelMatches={siebelMatches}
                 onLookupSiebelService={(serviceId) => run(async () => {
                   setSiebelMatches([]);
                   const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId });
                   if (!data.found) {
-                    setNotice({ title: "Siebel Lookup", detail: data.message || `No details found for service ID ${serviceId}.` });
+                    // Details of an earlier lookup must not stay with this service ID.
+                    setAssignmentForm((current) => clearSiebelFields(current));
+                    setNotice({ title: "Siebel Lookup", detail: `${data.message || `No details found for service ID ${serviceId}.`} Customer details were cleared.` });
                     return;
                   }
                   const matches = data.matches?.length ? data.matches : [{ service_id: data.service_id, order_number: data.order_number, assignment: data.assignment, raw: data.raw }];
                   if (matches.length > 1) {
+                    setAssignmentForm((current) => clearSiebelFields(current));
                     setSiebelMatches(matches);
-                    setNotice({ title: "Choose Siebel Row", detail: `${matches.length}${data.truncated ? "+" : ""} Siebel rows match service ID ${serviceId}. Choose one from the list under the service ID to fill in the customer details.` });
+                    setNotice({ title: "Choose Siebel Row", detail: `${matches.length}${data.truncated ? "+" : ""} Siebel rows match service ID ${serviceId}. Choose one from the list under the service ID; customer details stay empty and Create Assignment is disabled until you do.` });
                     return;
                   }
-                  setAssignmentForm((current) => ({
-                    ...current,
-                    ...matches[0].assignment,
-                    assignment_target_type: "business_customer",
-                    service_id: matches[0].assignment.service_id || serviceId
-                  }));
+                  setAssignmentForm((current) => applySiebelRow(current, matches[0], serviceId));
                   setNotice({ title: "Siebel Details Loaded", detail: `Business customer details were populated for service ID ${serviceId}.` });
                 })}
-                onSelectSiebelMatch={(match) => setAssignmentForm((current) => ({
-                  ...current,
-                  ...match.assignment,
-                  assignment_target_type: "business_customer",
-                  service_id: match.assignment.service_id || match.service_id || current.service_id
-                }))}
+                onSelectSiebelMatch={(match) => setAssignmentForm((current) => applySiebelRow(current, match, current.service_id))}
               />
             ) : null}
             {view === "capacity" ? <CapacityManagement resources={resources} /> : null}
@@ -2028,7 +2025,7 @@ ${errorMessage(error)}`
                   void registryAssignmentsQuery.refetch();
                   void poolsQuery.refetch();
                   void auditQuery.refetch();
-                  setNotice({ title: "BSS Delta Sync", detail: `Checked ${data.checked}. Updated ${data.updated}, unchanged ${data.unchanged}, failed ${data.failed}.` });
+                  setNotice({ title: "BSS Delta Sync", detail: `Checked ${data.checked}. Updated ${data.updated}, unchanged ${data.unchanged}, ambiguous (skipped) ${data.ambiguous ?? 0}, failed ${data.failed}.` });
                 })}
                 onImportRipePools={() => run(async () => {
                   const { data } = await api.post("/ripe/allocated-pools/bulk", { csv_text: ripePoolCsv, file_name: "ripe-allocated-pools.csv" });
@@ -3595,7 +3592,7 @@ function AssignmentManagement(props: {
             {assignmentDetailsPanel}
           </div>
           {workflow === "assign" ? (
-            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} />
+            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} blockedReason={siebelChoicePending(props.siebelMatches, props.form) ? "Choose a Siebel row first: several rows match this service ID." : ""} />
           ) : (
             <PartialReassignmentReviewCard
               summary={partialSummary}
@@ -3823,11 +3820,13 @@ type PartialReassignmentSummary = {
 function AssignmentReviewCard({
   summary,
   form,
-  onAssign
+  onAssign,
+  blockedReason = ""
 }: {
   summary: AssignmentDraftSummary;
   form: AssignmentPayload;
   onAssign: () => void;
+  blockedReason?: string;
 }) {
   const usable = summary.range ? (summary.range.prefix >= 31 ? summary.range.size : Math.max(0, summary.range.size - 2)) : 0;
   const remaining = summary.sourceSubnet && summary.range ? Math.max(0, summary.sourceSubnet.totalIps - summary.range.size) : 0;
@@ -3864,7 +3863,8 @@ function AssignmentReviewCard({
           After assignment, this CIDR will no longer be available for other use.
         </p>
       )}
-      <Button onClick={onAssign} disabled={!ready}>
+      {blockedReason ? <p className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-100">{blockedReason}</p> : null}
+      <Button onClick={onAssign} disabled={!ready || Boolean(blockedReason)}>
         Create Assignment
       </Button>
     </aside>
@@ -7030,6 +7030,46 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
 function siebelMatchesApply(matches: SiebelLookupMatch[], serviceId: string) {
   const wanted = serviceId.trim().toLowerCase();
   return Boolean(wanted) && matches.some((match) => (match.service_id || "").toLowerCase().includes(wanted) || wanted.includes((match.service_id || "").toLowerCase()));
+}
+
+// Fields a Siebel row fills in. Before a row is applied they go back to the pending-BSS baseline, so
+// nothing from an earlier lookup or another row is left behind (a row only carries fields with a value).
+const SIEBEL_FILLED_FIELDS = [
+  "service_order_id", "bss_customer_id", "logical_resource_id", "service_instance_id", "service_instance_name", "service_type",
+  "service_category", "service_description", "product_specification_id", "product_specification_name", "product_offering_id",
+  "product_offering_name", "product_instance_id", "customer_id", "customer_name", "organization_name", "organization_id",
+  "customer_type", "customer_type_id", "customer_account_id", "customer_segment", "commercial_reg_id", "unified_number",
+  "contact_name", "contact_number", "contact_email", "full_name", "mobile_number", "id_number", "email", "region", "region_id",
+  "city", "city_id", "site", "site_id", "location_name", "access_technology", "access_technology_id", "l3_service", "service",
+  "siebel_order_number", "siebel_last_sync_at", "siebel_last_checked_at", "siebel_payload_hash", "siebel_payload_json",
+] as const;
+
+function clearSiebelFields(form: AssignmentPayload): AssignmentPayload {
+  const cleared: Record<string, unknown> = { ...form };
+  const baseline = { ...emptyAssignment, ...pendingBssBusinessDefaults } as Record<string, unknown>;
+  for (const key of SIEBEL_FILLED_FIELDS) {
+    if (key in baseline) cleared[key] = baseline[key];
+  }
+  return cleared as AssignmentPayload;
+}
+
+function applySiebelRow(form: AssignmentPayload, match: SiebelLookupMatch, typedServiceId: string): AssignmentPayload {
+  return {
+    ...clearSiebelFields(form),
+    ...match.assignment,
+    assignment_target_type: "business_customer",
+    service_id: match.assignment.service_id || match.service_id || typedServiceId,
+  };
+}
+
+// Several rows matched and none has been chosen yet: the form must not be submitted.
+function siebelChoicePending(matches: SiebelLookupMatch[], form: AssignmentPayload) {
+  return (
+    form.assignment_target_type === "business_customer" &&
+    matches.length > 1 &&
+    siebelMatchesApply(matches, form.service_id) &&
+    !matches.some((match) => Boolean(match.assignment.siebel_payload_hash) && match.assignment.siebel_payload_hash === form.siebel_payload_hash)
+  );
 }
 
 function siebelMatchLabel(match: SiebelLookupMatch) {

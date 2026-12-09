@@ -391,6 +391,7 @@ export type BssDeltaSyncResponse = {
   checked: number;
   updated: number;
   unchanged: number;
+  ambiguous?: number;
   failed: number;
   audit: BssSyncAuditRecord[];
   message: string;

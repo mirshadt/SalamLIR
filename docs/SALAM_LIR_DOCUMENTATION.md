@@ -265,8 +265,9 @@ In Assignment Management, for business customer assignment:
 1. Enter BSS service ID.
 2. Click Query Siebel.
 3. The API calls Siebel using `service_id`.
-4. If one Siebel row matches, its data is mapped into the assignment form. If several rows match (the query is a LIKE on the service ID), a dropdown lists them (service ID, customer, order number, contact, city), with an exact service ID match first. Nothing is filled until the user chooses a row; choosing another row replaces the details. Up to 50 distinct rows are listed; identical rows are shown once. The response carries them in `matches`.
-5. The user reviews and creates the assignment.
+4. If one Siebel row matches, its data is mapped into the assignment form. If several rows match (the query is a LIKE on the service ID), a dropdown lists them (service ID, customer, order number, contact, city), with an exact service ID match first. Customer details from an earlier lookup are cleared and Create Assignment is disabled until the user chooses a row; choosing another row clears every Siebel field first, so nothing from the previous row remains. Up to 50 rows are listed; rows that map to the same customer fields are shown once. The list disappears when the service ID is edited, after an assignment is created, or when the assignment is no longer for a business customer. When no row matches, the customer fields are cleared. The response carries the rows in `matches`.
+5. Refresh BSS and BSS Delta Sync pick the row for an existing assignment by its saved Siebel order number, else the single row with exactly its service ID (a lone match is used as before). Otherwise the assignment is skipped as **ambiguous**: nothing changes locally, no CST UpdateLIR is queued, and the BSS sync audit records the reason. The sync summary counts ambiguous assignments separately.
+6. The user reviews and creates the assignment.
 
 Endpoint:
 

@@ -2,6 +2,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import backend.main as app
 
@@ -94,6 +95,40 @@ class SiebelLookupMatchesTest(unittest.TestCase):
         result = self.lookup(rows)
         self.assertEqual(len(result.matches), app.SIEBEL_LOOKUP_MAX_MATCHES)
         self.assertTrue(result.truncated)
+
+    def test_rows_differing_only_in_unmapped_columns_show_once(self):
+        FakeCursor.description = [("SERVICE_ID",), ("CUSTOMER_NAME",), ("ORDER_NUMBER",), ("ROW_ID",)]
+        self.addCleanup(setattr, FakeCursor, "description", [("SERVICE_ID",), ("CUSTOMER_NAME",), ("ORDER_NUMBER",)])
+        result = self.lookup([("1000010115149", "Alpha Holding", "ORD-1", "r1"), ("1000010115149", "Alpha Holding", "ORD-1", "r2")])
+        self.assertEqual(len(result.matches), 1)
+
+    @staticmethod
+    def existing(service_id="1000010115149", order=""):
+        return SimpleNamespace(id="a-1", service_id=service_id, siebel_order_number=order, service_order_id="")
+
+    def test_refresh_prefers_saved_order_number(self):
+        result = self.lookup(ROWS)
+        match, reason = app.siebel_match_for_assignment(result, self.existing(order="ORD-3"))
+        self.assertEqual(match.service_id, "1000010115149-3", reason)
+
+    def test_refresh_uses_single_exact_service_id(self):
+        result = self.lookup(ROWS)
+        match, _reason = app.siebel_match_for_assignment(result, self.existing(order="ORD-unknown"))
+        self.assertEqual(match.assignment["customer_name"], "Alpha Holding")
+
+    def test_refresh_skips_when_ambiguous(self):
+        rows = [("1000010115149-2", "Beta Trading", "ORD-2"), ("1000010115149-3", "Gamma LLC", "ORD-3")]
+        app.oracledb = FakeOracle(rows)
+        with app.connect() as connection:
+            after, audit, changed, status = app.sync_assignment_from_bss(connection, self.existing(service_id="10000101151"))
+        self.assertEqual((status, changed), ("ambiguous", False))
+        self.assertEqual(audit[0].status, "AMBIGUOUS")
+        self.assertIn("2 Siebel rows", audit[0].new_value)
+
+    def test_single_like_match_is_still_used(self):
+        result = self.lookup(ROWS[:1])
+        match, _reason = app.siebel_match_for_assignment(result, self.existing(service_id="10000101151"))
+        self.assertEqual(match.service_id, "1000010115149-2")
 
 
 if __name__ == "__main__":

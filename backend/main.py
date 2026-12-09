@@ -586,6 +586,7 @@ class BssDeltaSyncResponse(BaseModel):
     checked: int = 0
     updated: int = 0
     unchanged: int = 0
+    ambiguous: int = 0  # several Siebel rows, none identified: skipped, nothing changed or sent to CST
     failed: int = 0
     audit: list[BssSyncAuditRecord] = []
     message: str = ""
@@ -7933,6 +7934,30 @@ def fetch_siebel_business_customer(service_id: str) -> SiebelLookupResponse:
 
 
 SIEBEL_LOOKUP_MAX_MATCHES = 50
+SIEBEL_ROW_METADATA_FIELDS = {"siebel_last_sync_at", "siebel_last_checked_at", "siebel_payload_hash", "siebel_payload_json"}
+
+
+def siebel_match_for_assignment(lookup: SiebelLookupResponse, assignment: Assignment) -> tuple[SiebelLookupMatch | None, str]:
+    """The Siebel row an existing assignment is refreshed from, or None with the reason when it is not clear.
+
+    Order: the row with the assignment's saved Siebel order number; else the single row whose service ID is
+    exactly the assignment's; a lone LIKE match is used as before. Anything else is ambiguous: nothing changes."""
+    matches = lookup.matches or ([SiebelLookupMatch(service_id=lookup.service_id, order_number=lookup.order_number, assignment=lookup.assignment, raw=lookup.raw)] if lookup.found else [])
+    if len(matches) == 1 and not lookup.truncated:
+        return matches[0], ""
+    order_number = (assignment.siebel_order_number or assignment.service_order_id or "").strip()
+    if order_number:
+        by_order = [match for match in matches if match.order_number.strip() == order_number]
+        if len(by_order) == 1:
+            return by_order[0], ""
+    wanted = assignment.service_id.strip().casefold()
+    exact = [match for match in matches if match.service_id.strip().casefold() == wanted]
+    if len(exact) == 1:
+        return exact[0], ""
+    return None, (
+        f"{len(matches)}{'+' if lookup.truncated else ''} Siebel rows match service ID {assignment.service_id}; "
+        f"none is identified by order {order_number or '(none saved)'} or a single exact service ID"
+    )
 
 
 def siebel_lookup_matches(raws: list[dict[str, str]], service_id: str) -> list[SiebelLookupMatch]:
@@ -7941,9 +7966,11 @@ def siebel_lookup_matches(raws: list[dict[str, str]], service_id: str) -> list[S
     seen: set[str] = set()
     for raw in raws:
         patch = assignment_patch_from_siebel_row(raw, service_id)
-        if patch["siebel_payload_hash"] in seen:
+        # Rows that map to the same assignment fields would look identical in the list: keep the first.
+        key = stable_json_hash({field: value for field, value in patch.items() if field not in SIEBEL_ROW_METADATA_FIELDS})
+        if key in seen:
             continue
-        seen.add(patch["siebel_payload_hash"])
+        seen.add(key)
         matches.append(SiebelLookupMatch(service_id=patch.get("service_id", ""), order_number=patch.get("siebel_order_number", ""), assignment=patch, raw=raw))
     wanted = service_id.strip().casefold()
     matches.sort(key=lambda match: match.service_id.strip().casefold() != wanted)  # stable: Siebel order otherwise
@@ -8001,7 +8028,12 @@ def sync_assignment_from_bss(connection: sqlite3.Connection, assignment: Assignm
         audit = record_bss_sync_audit(connection, assignment.id, service_id, order_number, "LOOKUP", "", lookup.message, "NOT_FOUND")
         connection.execute("UPDATE assignments SET siebel_last_checked_at = ? WHERE id = ?", (now_iso(), assignment.id))
         return assignment, [audit], False, "not_found"
-    updated, audit_rows, changed = apply_bss_delta_to_assignment(connection, assignment, lookup.assignment)
+    match, reason = siebel_match_for_assignment(lookup, assignment)
+    if match is None:
+        audit = record_bss_sync_audit(connection, assignment.id, service_id, order_number, "LOOKUP", "", reason, "AMBIGUOUS")
+        connection.execute("UPDATE assignments SET siebel_last_checked_at = ? WHERE id = ?", (now_iso(), assignment.id))
+        return assignment, [audit], False, "ambiguous"
+    updated, audit_rows, changed = apply_bss_delta_to_assignment(connection, assignment, match.assignment)
     return updated, audit_rows, changed, "updated" if changed else "unchanged"
 
 
@@ -8022,12 +8054,16 @@ def refresh_assignment_from_siebel(assignment_id: str) -> BssDeltaSyncResponse:
         updated, audit_rows, changed, status = sync_assignment_from_bss(connection, assignment)
         record_audit(connection, "BSS Delta Sync", "assignment", assignment.id, assignment.model_dump_json(), updated.model_dump_json() if updated else "")
     checked = 1
-    return BssDeltaSyncResponse(checked=checked, updated=1 if changed else 0, unchanged=1 if status == "unchanged" else 0, failed=0 if status in {"updated", "unchanged"} else 1, audit=audit_rows, message=f"Siebel refresh {status}")
+    return BssDeltaSyncResponse(
+        checked=checked, updated=1 if changed else 0, unchanged=1 if status == "unchanged" else 0, ambiguous=1 if status == "ambiguous" else 0,
+        failed=0 if status in {"updated", "unchanged", "ambiguous"} else 1, audit=audit_rows,
+        message=f"Siebel refresh {status}" + (f": {audit_rows[0].new_value}" if status == "ambiguous" and audit_rows else ""),
+    )
 
 
 @app.post("/siebel/delta-sync", response_model=BssDeltaSyncResponse)
 def run_siebel_delta_sync() -> BssDeltaSyncResponse:
-    checked = updated_count = unchanged = failed = 0
+    checked = updated_count = unchanged = ambiguous = failed = 0
     audit_rows: list[BssSyncAuditRecord] = []
     with connect() as connection:
         assignments = [
@@ -8053,6 +8089,8 @@ def run_siebel_delta_sync() -> BssDeltaSyncResponse:
                     record_audit(connection, "BSS Delta Sync", "assignment", assignment.id, before.model_dump_json(), after.model_dump_json() if after else "")
                 elif status == "unchanged":
                     unchanged += 1
+                elif status == "ambiguous":
+                    ambiguous += 1
                 else:
                     failed += 1
             except HTTPException as exc:
@@ -8061,7 +8099,7 @@ def run_siebel_delta_sync() -> BssDeltaSyncResponse:
             except Exception as exc:
                 failed += 1
                 audit_rows.append(record_bss_sync_audit(connection, assignment.id, assignment.service_id, assignment.siebel_order_number or assignment.service_order_id, "LOOKUP", "", str(exc), "FAILED"))
-    return BssDeltaSyncResponse(checked=checked, updated=updated_count, unchanged=unchanged, failed=failed, audit=audit_rows[:100], message="Siebel delta sync completed")
+    return BssDeltaSyncResponse(checked=checked, updated=updated_count, unchanged=unchanged, ambiguous=ambiguous, failed=failed, audit=audit_rows[:100], message="Siebel delta sync completed")
 
 
 @app.get("/siebel/delta-audit", response_model=list[BssSyncAuditRecord])
