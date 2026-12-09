@@ -46,6 +46,8 @@ class RipeAllocationReductionTest(unittest.TestCase):
         self.original_db_path = app.DB_PATH
         app.DB_PATH = self.temp_dir / "ipam.test.db"
         app.init_db()
+        app.RIPE_APPLIES_RUNNING.clear()
+        self.addCleanup(app.RIPE_APPLIES_RUNNING.clear)
         self.calls: list[tuple[str, str, str]] = []
         self.ripe_objects = list(RIPE_TODAY)
         self.getlir_pages: list[int] = []
@@ -424,6 +426,7 @@ class RipeAllocationReductionTest(unittest.TestCase):
         finding = self.finding(self.discover(), "93.191.104.0/21")
         app.confirm_ripe_allocation_discrepancy(finding.id)
         app.start_ripe_allocation_apply(finding.id, BackgroundTasks())  # the task never runs: API stopped
+        app.RIPE_APPLIES_RUNNING.clear()  # a new process knows no running applies
         with app.connect() as connection:
             self.assertEqual(app.recover_interrupted_ripe_applies(connection, app.RIPE_APPLY_STALE_SECONDS), 0, "a recent apply is left alone")
             old = (app.datetime.now(app.timezone.utc) - app.timedelta(hours=1)).isoformat()
@@ -441,6 +444,7 @@ class RipeAllocationReductionTest(unittest.TestCase):
         finding = self.finding(self.discover(), "93.191.104.0/21")
         app.confirm_ripe_allocation_discrepancy(finding.id)
         app.start_ripe_allocation_apply(finding.id, BackgroundTasks())
+        app.RIPE_APPLIES_RUNNING.clear()  # API restart
         with app.connect() as connection:
             old = (app.datetime.now(app.timezone.utc) - app.timedelta(minutes=5)).isoformat()
             connection.execute("UPDATE ripe_allocation_discrepancies SET claimed_at = ? WHERE id = ?", (old, finding.id))
@@ -448,6 +452,58 @@ class RipeAllocationReductionTest(unittest.TestCase):
         row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
         self.assertEqual(row.status, "READY")
         self.assertIn("interrupted", row.message)
+
+    def test_running_apply_is_never_recovered(self):
+        from fastapi import BackgroundTasks
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        tasks = BackgroundTasks()
+        app.start_ripe_allocation_apply(finding.id, tasks)
+        with app.connect() as connection:  # a slow (paced) live check: the claim is old, the run is alive
+            old = (app.datetime.now(app.timezone.utc) - app.timedelta(hours=2)).isoformat()
+            connection.execute("UPDATE ripe_allocation_discrepancies SET claimed_at = ? WHERE id = ?", (old, finding.id))
+        app.init_db()  # e.g. POST /database/sync while the apply runs
+        with self.assertRaises(app.HTTPException) as caught:
+            app.start_ripe_allocation_apply(finding.id, BackgroundTasks())
+        self.assertEqual(caught.exception.status_code, 409)
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "APPLYING")
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "APPLIED", row.message)
+        self.assertNotIn(finding.id, app.RIPE_APPLIES_RUNNING)
+
+    def test_apply_holds_push_lock_until_committed(self):
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Internal", internal=True)
+        self.send_everything_in("217.26.128.0/21")
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        seen: list[bool] = []
+        original = app.remove_not_required_cst_jobs
+        def watch(*args, **kwargs):
+            seen.append(app.CST_PENDING_PUSH_LOCK.locked())
+            return original(*args, **kwargs)
+        self.addCleanup(setattr, app, "remove_not_required_cst_jobs", original)
+        app.remove_not_required_cst_jobs = watch
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertTrue(seen and all(seen), "no push can start between the live check and dropping old jobs")
+        self.assertFalse(app.CST_PENDING_PUSH_LOCK.locked())
+
+    def test_apply_waits_for_running_push(self):
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.CST_PENDING_PUSH_LOCK.acquire()
+        try:
+            with self.assertRaises(app.HTTPException) as caught:
+                app.apply_ripe_allocation_discrepancy(finding.id)
+        finally:
+            app.CST_PENDING_PUSH_LOCK.release()
+        self.assertIn("push is running", caught.exception.detail)
+        self.assertEqual(self.calls, [])
 
     def queued_job_on_sold_record(self):
         """A waiting UpdateLIR on the CST record the plan deletes, filed under another resource."""

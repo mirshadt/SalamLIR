@@ -6875,7 +6875,7 @@ def cst_live_status_id(record: dict) -> int | None:
     return cst_int_value(record.get("assignmentStatusId"))
 
 
-def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
+def cst_fetch_all_live_records(connection: sqlite3.Connection, lock_held: bool = False) -> dict:
     """Pull every GetLIRData page now, following data.pagination (hasMoreData / pageCount), 1000 records
     per page (the API maximum). Required before a RIPE reduction is applied: the change is planned against
     what CST really holds. Any failed or malformed page stops the pull (and the apply)."""
@@ -6884,7 +6884,7 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
         raise HTTPException(status_code=409, detail="Live CST check needs the CST connection enabled")
     if not config.get_enabled:
         raise HTTPException(status_code=409, detail="Live CST check needs GetLIR enabled in the CST settings")
-    if not CST_PENDING_PUSH_LOCK.acquire(blocking=False):
+    if not lock_held and not CST_PENDING_PUSH_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="A CST push is running; apply when it has finished")
     try:
         delay = cst_rate_limit_delay_seconds(config)
@@ -6920,7 +6920,8 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
             # A record without subnet or Transaction ID cannot be placed, so it could overlap the pool.
             raise HTTPException(status_code=502, detail=f"Live CST check: {len(incomplete)} CST record(s) without ipSubnet/transactionId cannot be checked: {', '.join(incomplete[:10])}")
     finally:
-        CST_PENDING_PUSH_LOCK.release()
+        if not lock_held:
+            CST_PENDING_PUSH_LOCK.release()
     record_audit(connection, "CST Live Records Pulled", "cst_getlir", "all-pages", "", json.dumps({"pages": pages, "records": len(records)}))
     return {"pages": pages, "records": records}
 
@@ -8241,6 +8242,8 @@ def start_ripe_allocation_apply(discrepancy_id: str, background_tasks: Backgroun
         if not claimed:
             current = connection.execute("SELECT status FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
             raise HTTPException(status_code=409, detail=f"Discrepancy is {current['status']}; only READY discrepancies can be applied")
+        with RIPE_APPLIES_RUNNING_LOCK:
+            RIPE_APPLIES_RUNNING.add(discrepancy_id)  # from the claim on, until the background run ends
     background_tasks.add_task(run_ripe_allocation_apply, discrepancy_id)
     with connect() as connection:
         return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
@@ -8248,15 +8251,22 @@ def start_ripe_allocation_apply(discrepancy_id: str, background_tasks: Backgroun
 
 RIPE_APPLY_STALE_SECONDS = 30 * 60  # an apply still APPLYING after this was interrupted (API restart)
 RIPE_APPLY_STALE_AT_STARTUP_SECONDS = 120  # at API start no apply of this process is running any more
+# Applies this API process is running now. Age alone cannot tell "interrupted" from "slow" (a paced live
+# check can take long; init_db also runs from /database/sync), so these are never recovered.
+RIPE_APPLIES_RUNNING: set[str] = set()
+RIPE_APPLIES_RUNNING_LOCK = threading.Lock()
 
 
 def recover_interrupted_ripe_applies(connection: sqlite3.Connection, older_than_seconds: int) -> int:
     """An apply runs in a background task of the API process; when the process stops, the row stayed
     APPLYING for good. It goes back to READY (its plan is re-checked on the next apply)."""
     cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
+    with RIPE_APPLIES_RUNNING_LOCK:
+        running = sorted(RIPE_APPLIES_RUNNING)
+    running_marks = ",".join("?" for _ in running) or "''"
     result = connection.execute(
-        "UPDATE ripe_allocation_discrepancies SET status = 'READY', message = ? WHERE status = 'APPLYING' AND (claimed_at = '' OR claimed_at < ?)",
-        ("Previous apply was interrupted (API restarted); the plan is re-checked when you apply again", cutoff),
+        f"UPDATE ripe_allocation_discrepancies SET status = 'READY', message = ? WHERE status = 'APPLYING' AND (claimed_at = '' OR claimed_at < ?) AND id NOT IN ({running_marks})",
+        ("Previous apply was interrupted (API restarted); the plan is re-checked when you apply again", cutoff, *running),
     )
     if result.rowcount:
         record_audit(connection, "RIPE Allocation Apply Interrupted", "ripe_allocation_discrepancy", "interrupted", "", json.dumps({"rows": result.rowcount}))
@@ -8273,9 +8283,23 @@ def run_ripe_allocation_apply(discrepancy_id: str) -> None:
                 "UPDATE ripe_allocation_discrepancies SET status = CASE WHEN status = 'APPLYING' THEN 'READY' ELSE status END, message = ? WHERE id = ?",
                 (f"Apply stopped: {detail}"[:2000], discrepancy_id),
             )
+    finally:
+        with RIPE_APPLIES_RUNNING_LOCK:
+            RIPE_APPLIES_RUNNING.discard(discrepancy_id)
 
 
 def apply_ripe_allocation_discrepancy(discrepancy_id: str, already_claimed: bool = False) -> RipeAllocationDiscrepancy:
+    """Runs under the CST push lock, from the live check until the local changes are committed, so no push
+    can send an old job on a record the plan deletes in between."""
+    if not CST_PENDING_PUSH_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A CST push is running; apply when it has finished")
+    try:
+        return apply_ripe_allocation_discrepancy_locked(discrepancy_id, already_claimed)
+    finally:
+        CST_PENDING_PUSH_LOCK.release()
+
+
+def apply_ripe_allocation_discrepancy_locked(discrepancy_id: str, already_claimed: bool = False) -> RipeAllocationDiscrepancy:
     """Bring the local LIR and CST in line with RIPE for one reduced pool.
 
     Locally the pool is replaced by its kept parts (children re-linked; free blocks in the sold part
@@ -8310,7 +8334,7 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str, already_claimed: bool
         # Own connection: the pull's token refresh and audit commit on their own, and this connection has
         # only read so far, so no write lock is held while CST pages are fetched.
         with connect() as live_connection:
-            live = cst_fetch_all_live_records(live_connection)
+            live = cst_fetch_all_live_records(live_connection, lock_held=True)
         mismatches, verified = ripe_pool_live_mismatches(connection, normalize_network(pool_resource.cidr), detail, live)
         if mismatches:
             connection.execute("UPDATE ripe_allocation_discrepancies SET message = ? WHERE id = ?", ("Live CST check failed: " + "; ".join(mismatches[:10]), discrepancy_id))
