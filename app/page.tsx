@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState, type UIEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -2441,7 +2441,7 @@ function ResourceRegistry(props: {
         />
       ) : null}
       {activeRegistryPanel === "lir-discovery" && props.ripeDiscoveryResult ? (
-        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? NO_RIPE_DISCREPANCIES} />
+        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? NO_RIPE_DISCREPANCIES} onApplied={props.onDiscoverRipePools} />
       ) : null}
 
       {activeRegistryPanel === "ripe-worklist" ? (
@@ -2491,8 +2491,16 @@ const RIPE_DISCREPANCY_CASE_LABEL: Record<string, string> = {
   FULLY_SOLD: "Fully sold",
 };
 
-function RipeAllocationDiscrepancies({ items }: { items: RipeAllocationDiscrepancy[] }) {
+function RipeAllocationDiscrepancies({ items, onApplied }: { items: RipeAllocationDiscrepancy[]; onApplied: () => void }) {
   const [rows, setRows] = useState<RipeAllocationDiscrepancy[]>(items);
+  // Stops the apply follow-up loop when the panel is left; the apply itself keeps running on the server.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const [busyId, setBusyId] = useState("");
   const [message, setMessage] = useState("");
   const [openId, setOpenId] = useState("");
@@ -2517,20 +2525,24 @@ function RipeAllocationDiscrepancies({ items }: { items: RipeAllocationDiscrepan
         let current: RipeAllocationDiscrepancy | undefined;
         for (let attempt = 0; attempt < 400; attempt += 1) {
           await new Promise((resolve) => window.setTimeout(resolve, 3000));
+          if (!mounted.current) return;
           const all = await getRipeAllocationDiscrepancies();
           current = all.find((item) => item.id === row.id);
           if (current && current.status !== "APPLYING") break;
         }
+        if (!mounted.current) return;
         if (current) {
           replace(current);
           setMessage(`${row.pool_cidr}: ${current.message || current.status}`);
+          // The local pool changed: refresh the discovery table above.
+          if (current.status === "APPLIED") onApplied();
         }
       }
     } catch (error) {
       const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
       setMessage(`${row.pool_cidr}: ${detail || (error instanceof Error ? error.message : String(error))}`);
     } finally {
-      setBusyId("");
+      if (mounted.current) setBusyId("");
     }
   };
   const exportRows = () => downloadBlob(

@@ -5667,8 +5667,11 @@ def init_db() -> None:
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
         connection.executescript(RIPE_ALLOCATION_DISCREPANCY_SCHEMA)
-        if "counted_at" not in {row["name"] for row in connection.execute("PRAGMA table_info(ripe_allocation_discrepancies)").fetchall()}:
-            connection.execute("ALTER TABLE ripe_allocation_discrepancies ADD COLUMN counted_at TEXT NOT NULL DEFAULT ''")
+        discrepancy_columns = {row["name"] for row in connection.execute("PRAGMA table_info(ripe_allocation_discrepancies)").fetchall()}
+        for column in ("counted_at", "claimed_at"):
+            if column not in discrepancy_columns:
+                connection.execute(f"ALTER TABLE ripe_allocation_discrepancies ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        recover_interrupted_ripe_applies(connection, RIPE_APPLY_STALE_AT_STARTUP_SECONDS)
         bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
         for column in ("csv_text", "options_json", "parent_batch_id"):
             if column not in bulk_columns:
@@ -6613,6 +6616,7 @@ CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
   last_seen_at TEXT NOT NULL DEFAULT '',
   confirmed_at TEXT NOT NULL DEFAULT '',
   counted_at TEXT NOT NULL DEFAULT '',
+  claimed_at TEXT NOT NULL DEFAULT '',
   applied_at TEXT NOT NULL DEFAULT '',
   batch_id TEXT NOT NULL DEFAULT '',
   message TEXT NOT NULL DEFAULT ''
@@ -6721,6 +6725,10 @@ def ripe_reduction_plan(connection: sqlite3.Connection, pool: ResourceRecord, ke
             continue
         if status_id not in (None, 1):
             blockers.append(f"CST record {network} ({row['transaction_id']}) is still {assignment_status_id_name(status_id)} in CST; unassign it first")
+        # Older jobs on this record (e.g. a queued UpdateLIR from a release) would race the DeleteLIR:
+        # a running one blocks; waiting or failed ones are dropped on Apply.
+        if connection.execute("SELECT 1 FROM cst_sync_jobs WHERE transaction_id = ? AND status = 'RUNNING' LIMIT 1", (str(row["transaction_id"]),)).fetchone():
+            blockers.append(f"CST record {network} ({row['transaction_id']}) has a CST job running; wait for it to finish")
         plan.append({"operation": "DELETE", "cidr": str(network), "transactionId": str(row["transaction_id"]), "reason": "Old record covers space no longer allocated to Salam in RIPE"})
         if part == "CROSSING":
             for portion in network_intersections(network, kept):
@@ -6847,7 +6855,8 @@ def cst_getlir_page(body: object) -> tuple[list[dict], dict]:
         raise HTTPException(status_code=502, detail="Live CST check: GetLIRData response has no data.pagination / data.lirDataList")
     raw = data.get("lirDataList") or []
     records = [item for item in raw if isinstance(item, dict) and item.get("transactionId") and item.get("ipSubnet")]
-    return records, data["pagination"], len(raw)
+    incomplete = [str(item.get("transactionId") or "?") if isinstance(item, dict) else "?" for item in raw if not (isinstance(item, dict) and item.get("transactionId") and item.get("ipSubnet"))]
+    return records, data["pagination"], len(raw), incomplete
 
 
 def cst_live_status_id(record: dict) -> int | None:
@@ -6874,6 +6883,7 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
         pages = 0
         total_reported = None
         items_read = 0
+        incomplete: list[str] = []
         for page_number in range(1, CST_GETLIR_MAX_PAGES + 1):
             if page_number > 1 and delay > 0:
                 time.sleep(delay)
@@ -6884,9 +6894,10 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
             if status != "SUCCESS":
                 raise HTTPException(status_code=502, detail=f"Live CST check: GetLIR page {page_number} failed ({error})")
             body = response.get("body", response) if isinstance(response, dict) else response
-            page_records, pagination, raw_count = cst_getlir_page(body)
+            page_records, pagination, raw_count, page_incomplete = cst_getlir_page(body)
             records.extend(page_records)
             items_read += raw_count
+            incomplete.extend(page_incomplete)
             pages = page_number
             total_reported = cst_int_value(pagination.get("totalRecords"))
             page_count = cst_int_value(pagination.get("pageCount")) or 0
@@ -6896,10 +6907,13 @@ def cst_fetch_all_live_records(connection: sqlite3.Connection) -> dict:
             raise HTTPException(status_code=502, detail=f"Live CST check: more than {CST_GETLIR_MAX_PAGES} GetLIR pages; raise the limit")
         if total_reported is not None and total_reported != items_read:
             raise HTTPException(status_code=502, detail=f"Live CST check: CST reported {total_reported} records but {items_read} were read")
+        if incomplete:
+            # A record without subnet or Transaction ID cannot be placed, so it could overlap the pool.
+            raise HTTPException(status_code=502, detail=f"Live CST check: {len(incomplete)} CST record(s) without ipSubnet/transactionId cannot be checked: {', '.join(incomplete[:10])}")
     finally:
         CST_PENDING_PUSH_LOCK.release()
     record_audit(connection, "CST Live Records Pulled", "cst_getlir", "all-pages", "", json.dumps({"pages": pages, "records": len(records)}))
-    return {"pages": pages, "records": records, "incomplete_items": items_read - len(records)}
+    return {"pages": pages, "records": records}
 
 
 def ripe_pool_live_mismatches(connection: sqlite3.Connection, pool_net: IPv4Network, detail: dict, live: dict) -> tuple[list[str], int]:
@@ -8183,12 +8197,35 @@ def start_ripe_allocation_apply(discrepancy_id: str, background_tasks: Backgroun
         row = connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="RIPE allocation discrepancy not found")
-        if str(row["status"]) != "READY":
-            raise HTTPException(status_code=409, detail=f"Discrepancy is {row['status']}; only READY discrepancies can be applied")
-        connection.execute("UPDATE ripe_allocation_discrepancies SET status = 'APPLYING', message = ? WHERE id = ?", ("Applying: live CST check in progress", discrepancy_id))
+        recover_interrupted_ripe_applies(connection, RIPE_APPLY_STALE_SECONDS)
+        # One statement claims the finding: a second click (or user) finds nothing READY to claim.
+        claimed = connection.execute(
+            "UPDATE ripe_allocation_discrepancies SET status = 'APPLYING', claimed_at = ?, message = ? WHERE id = ? AND status = 'READY'",
+            (now_iso(), "Applying: live CST check in progress", discrepancy_id),
+        ).rowcount
+        if not claimed:
+            current = connection.execute("SELECT status FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone()
+            raise HTTPException(status_code=409, detail=f"Discrepancy is {current['status']}; only READY discrepancies can be applied")
     background_tasks.add_task(run_ripe_allocation_apply, discrepancy_id)
     with connect() as connection:
         return ripe_discrepancy_from_row(connection.execute("SELECT * FROM ripe_allocation_discrepancies WHERE id = ?", (discrepancy_id,)).fetchone())
+
+
+RIPE_APPLY_STALE_SECONDS = 30 * 60  # an apply still APPLYING after this was interrupted (API restart)
+RIPE_APPLY_STALE_AT_STARTUP_SECONDS = 120  # at API start no apply of this process is running any more
+
+
+def recover_interrupted_ripe_applies(connection: sqlite3.Connection, older_than_seconds: int) -> int:
+    """An apply runs in a background task of the API process; when the process stops, the row stayed
+    APPLYING for good. It goes back to READY (its plan is re-checked on the next apply)."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)).isoformat()
+    result = connection.execute(
+        "UPDATE ripe_allocation_discrepancies SET status = 'READY', message = ? WHERE status = 'APPLYING' AND (claimed_at = '' OR claimed_at < ?)",
+        ("Previous apply was interrupted (API restarted); the plan is re-checked when you apply again", cutoff),
+    )
+    if result.rowcount:
+        record_audit(connection, "RIPE Allocation Apply Interrupted", "ripe_allocation_discrepancy", "interrupted", "", json.dumps({"rows": result.rowcount}))
+    return result.rowcount
 
 
 def run_ripe_allocation_apply(discrepancy_id: str) -> None:
@@ -8315,11 +8352,15 @@ def apply_ripe_allocation_discrepancy(discrepancy_id: str, already_claimed: bool
                 "UPDATE ip_resources SET root_pool_uuid = ?, parent_resource_uuid = CASE WHEN parent_resource_uuid = ? THEN ? ELSE parent_resource_uuid END WHERE resource_uuid = ?",
                 (target.resource_uuid, pool_resource.resource_uuid, target.resource_uuid, child.resource_uuid),
             )
-        # Waiting or failed jobs of subnets removed locally (sold space, the old pool) must never be sent.
+        # Waiting or failed jobs of subnets removed locally (sold space, the old pool), and of the CST records
+        # this plan deletes, must never be sent: the chain below replaces them.
         marks = ",".join("?" for _ in removed_uuids)
+        deleted_ids = [step["transactionId"] for step in detail["plan"] if step["operation"] == "DELETE"]
+        id_marks = ",".join("?" for _ in deleted_ids) or "''"
         connection.execute(
-            f"UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid IN ({marks}) AND status IN ('PENDING', 'FAILED', 'BLOCKED')",
-            (f"{CST_RIPE_REDUCED_NOTE}: {pool_resource.cidr} no longer allocated to Salam", timestamp, *removed_uuids),
+            f"""UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ?
+                WHERE (resource_uuid IN ({marks}) OR transaction_id IN ({id_marks})) AND status IN ('PENDING', 'FAILED', 'BLOCKED')""",
+            (f"{CST_RIPE_REDUCED_NOTE}: {pool_resource.cidr} no longer allocated to Salam", timestamp, *removed_uuids, *deleted_ids),
         )
         remove_not_required_cst_jobs(connection)
         materialize_bulk_unassigned_fragments(connection)

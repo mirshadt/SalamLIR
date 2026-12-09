@@ -395,12 +395,88 @@ class RipeAllocationReductionTest(unittest.TestCase):
             app.apply_ripe_allocation_discrepancy(finding.id)
         self.assertIn("older than 24 hours", caught.exception.detail)
 
-    def test_total_records_counts_incomplete_items(self):
+    def test_incomplete_cst_items_block_apply(self):
         self.pool("93.191.104.0/21")
         finding = self.finding(self.discover(), "93.191.104.0/21")
         app.confirm_ripe_allocation_discrepancy(finding.id)
-        self.live_extra = [{"transactionId": "no-subnet", "assignmentStatus": {"id": "1"}}]  # incomplete item elsewhere in CST
-        self.assertEqual(app.apply_ripe_allocation_discrepancy(finding.id).status, "APPLIED")
+        self.live_extra = [{"transactionId": "no-subnet", "assignmentStatus": {"id": "1"}}]  # cannot be placed: could overlap the pool
+        with self.assertRaises(app.HTTPException) as caught:
+            app.apply_ripe_allocation_discrepancy(finding.id)
+        self.assertIn("cannot be checked", caught.exception.detail)
+        self.assertIn("no-subnet", caught.exception.detail)
+        self.assertEqual(self.calls, [])
+
+    def test_second_apply_is_refused_while_first_runs(self):
+        from fastapi import BackgroundTasks
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        first = BackgroundTasks()
+        app.start_ripe_allocation_apply(finding.id, first)
+        with self.assertRaises(app.HTTPException) as caught:
+            app.start_ripe_allocation_apply(finding.id, BackgroundTasks())
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertEqual(len(first.tasks), 1)
+
+    def test_interrupted_apply_returns_to_ready(self):
+        from fastapi import BackgroundTasks
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.start_ripe_allocation_apply(finding.id, BackgroundTasks())  # the task never runs: API stopped
+        with app.connect() as connection:
+            self.assertEqual(app.recover_interrupted_ripe_applies(connection, app.RIPE_APPLY_STALE_SECONDS), 0, "a recent apply is left alone")
+            old = (app.datetime.now(app.timezone.utc) - app.timedelta(hours=1)).isoformat()
+            connection.execute("UPDATE ripe_allocation_discrepancies SET claimed_at = ? WHERE id = ?", (old, finding.id))
+        tasks = BackgroundTasks()
+        self.assertEqual(app.start_ripe_allocation_apply(finding.id, tasks).status, "APPLYING", "a new apply claims the recovered row")
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "APPLIED", row.message)
+
+    def test_restart_recovers_applying_rows(self):
+        from fastapi import BackgroundTasks
+        self.pool("93.191.104.0/21")
+        finding = self.finding(self.discover(), "93.191.104.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.start_ripe_allocation_apply(finding.id, BackgroundTasks())
+        with app.connect() as connection:
+            old = (app.datetime.now(app.timezone.utc) - app.timedelta(minutes=5)).isoformat()
+            connection.execute("UPDATE ripe_allocation_discrepancies SET claimed_at = ? WHERE id = ?", (old, finding.id))
+        app.init_db()  # API restart
+        row = next(item for item in app.list_ripe_allocation_discrepancies() if item.id == finding.id)
+        self.assertEqual(row.status, "READY")
+        self.assertIn("interrupted", row.message)
+
+    def queued_job_on_sold_record(self):
+        """A waiting UpdateLIR on the CST record the plan deletes, filed under another resource."""
+        self.pool("217.26.128.0/21", send_whole=False)
+        self.assignment("217.26.128.0/24", 256, "Internal", internal=True)
+        self.send_everything_in("217.26.128.0/21")
+        with app.connect() as connection:
+            sold_block = app.find_resource_by_cidr(connection, "217.26.132.0/22")
+            queued = app.create_cst_sync_jobs(connection, [(sold_block, "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)[0]
+            connection.execute("UPDATE cst_sync_jobs SET resource_uuid = 'elsewhere' WHERE id = ?", (queued.id,))
+        return queued
+
+    def test_waiting_job_on_deleted_record_is_dropped(self):
+        queued = self.queued_job_on_sold_record()
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        app.confirm_ripe_allocation_discrepancy(finding.id)
+        app.apply_ripe_allocation_discrepancy(finding.id)
+        with app.connect() as connection:
+            left = connection.execute("SELECT status FROM cst_sync_jobs WHERE id = ?", (queued.id,)).fetchone()
+        self.assertIsNone(left, "the waiting UpdateLIR never races the DeleteLIR")
+        self.assertEqual([(op, cidr) for op, cidr, _tx in self.calls], [("DELETE", "217.26.132.0/22")])
+
+    def test_running_job_on_deleted_record_blocks(self):
+        queued = self.queued_job_on_sold_record()
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_sync_jobs SET status = 'RUNNING', updated_at = ? WHERE id = ?", (app.now_iso(), queued.id))
+        finding = self.finding(self.discover(), "217.26.128.0/21")
+        self.assertEqual(finding.status, "BLOCKED")
+        self.assertTrue(any("CST job running" in blocker for blocker in finding.blockers), finding.blockers)
 
     def test_promoted_sub_pool_gets_ripe_tags(self):
         self.pool("93.191.104.0/21")
