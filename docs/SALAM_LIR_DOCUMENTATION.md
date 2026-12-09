@@ -265,7 +265,7 @@ In Assignment Management, for business customer assignment:
 1. Enter BSS service ID.
 2. Click Query Siebel.
 3. The API calls Siebel using `service_id`.
-4. Returned data is mapped into the assignment form.
+4. If one Siebel row matches, its data is mapped into the assignment form. If several rows match (the query is a LIKE on the service ID), a dropdown lists them (service ID, customer, order number, contact, city), with an exact service ID match first. Nothing is filled until the user chooses a row; choosing another row replaces the details. Up to 50 distinct rows are listed; identical rows are shown once. The response carries them in `matches`.
 5. The user reviews and creates the assignment.
 
 Endpoint:

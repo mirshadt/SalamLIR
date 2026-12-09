@@ -105,6 +105,7 @@ import {
   ResourceRecord,
   SiebelConfig,
   SiebelConfigPayload,
+  SiebelLookupMatch,
   SiebelLookupResponse,
   retryCstJob,
   retryFailedCstBatch,
@@ -892,6 +893,8 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [activeRegistryPanel, setActiveRegistryPanel] = useState<RegistryPanelId>("subnet-navigator");
   const [poolForm, setPoolForm] = useState({ cidr: "10.24.0.0/16", name: "Private IPv4 Allocation", region: "Riyadh", description: "Private allocation registered locally. Public allocations are synchronized from RIPE." });
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
+  // Several Siebel rows can match one (LIKE) service ID: the user picks one before the form is filled.
+  const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
   const [poolAssignmentDraft, setPoolAssignmentDraft] = useState<PoolAssignmentDraft>({ selectionMode: "subnet", parentPoolId: "", poolSearch: "", startIp: "", endIp: "", prefix: "24" });
   const [reservationForm, setReservationForm] = useState({ cidr: "5.42.225.0/24", purpose: "Enterprise Expansion", requestedBy: "", expiryDate: "", notes: "" });
   const [splitForm, setSplitForm] = useState({ poolId: "", search: "", prefix: "24", direction: "start" as PartitionDirection });
@@ -1802,20 +1805,34 @@ ${errorMessage(error)}`
                   void poolsQuery.refetch();
                   setNotice({ title: "BSS Delta Sync", detail: `${data.message}: ${data.updated} updated, ${data.unchanged} unchanged, ${data.failed} failed.` });
                 })}
+                siebelMatches={siebelMatches}
                 onLookupSiebelService={(serviceId) => run(async () => {
+                  setSiebelMatches([]);
                   const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId });
                   if (!data.found) {
                     setNotice({ title: "Siebel Lookup", detail: data.message || `No details found for service ID ${serviceId}.` });
                     return;
                   }
+                  const matches = data.matches?.length ? data.matches : [{ service_id: data.service_id, order_number: data.order_number, assignment: data.assignment, raw: data.raw }];
+                  if (matches.length > 1) {
+                    setSiebelMatches(matches);
+                    setNotice({ title: "Choose Siebel Row", detail: `${matches.length}${data.truncated ? "+" : ""} Siebel rows match service ID ${serviceId}. Choose one from the list under the service ID to fill in the customer details.` });
+                    return;
+                  }
                   setAssignmentForm((current) => ({
                     ...current,
-                    ...data.assignment,
+                    ...matches[0].assignment,
                     assignment_target_type: "business_customer",
-                    service_id: data.assignment.service_id || serviceId
+                    service_id: matches[0].assignment.service_id || serviceId
                   }));
                   setNotice({ title: "Siebel Details Loaded", detail: `Business customer details were populated for service ID ${serviceId}.` });
                 })}
+                onSelectSiebelMatch={(match) => setAssignmentForm((current) => ({
+                  ...current,
+                  ...match.assignment,
+                  assignment_target_type: "business_customer",
+                  service_id: match.assignment.service_id || match.service_id || current.service_id
+                }))}
               />
             ) : null}
             {view === "capacity" ? <CapacityManagement resources={resources} /> : null}
@@ -3329,6 +3346,8 @@ function AssignmentManagement(props: {
   onStatus: (assignment: Assignment, status: AssignmentStatus) => void;
   onRefreshSiebelAssignment: (assignment: Assignment) => void;
   onLookupSiebelService: (serviceId: string) => void;
+  siebelMatches: SiebelLookupMatch[];
+  onSelectSiebelMatch: (match: SiebelLookupMatch) => void;
 }) {
   const [workflow, setWorkflow] = useState<AssignmentWorkflow>("assign");
   const [partialAssignmentId, setPartialAssignmentId] = useState("");
@@ -3469,7 +3488,21 @@ function AssignmentManagement(props: {
               <Search className="h-4 w-4" />
               Query Siebel
             </Button>
-            <p className="text-xs text-muted-foreground md:col-span-2">Fetch business customer details from Siebel by service ID and populate the fields below. Customer ID is synced as data, not used as the key.</p>
+            {props.siebelMatches.length > 1 && siebelMatchesApply(props.siebelMatches, props.form.service_id) ? (
+              <label className="grid gap-1 md:col-span-2">
+                <span className="text-xs font-medium text-muted-foreground">{props.siebelMatches.length} Siebel rows match: choose one to fill in the details</span>
+                <Select
+                  value={String(props.siebelMatches.findIndex((match) => match.assignment.siebel_payload_hash && match.assignment.siebel_payload_hash === props.form.siebel_payload_hash))}
+                  values={props.siebelMatches.map((_match, index) => String(index))}
+                  labels={Object.fromEntries(props.siebelMatches.map((match, index) => [String(index), siebelMatchLabel(match)]))}
+                  onChange={(index) => {
+                    const match = props.siebelMatches[Number(index)];
+                    if (index !== "" && match) props.onSelectSiebelMatch(match);
+                  }}
+                />
+              </label>
+            ) : null}
+            <p className="text-xs text-muted-foreground md:col-span-2">Fetch business customer details from Siebel by service ID and populate the fields below. When several rows match, choose one from the list. Customer ID is synced as data, not used as the key.</p>
           </div>
         ) : null}
         <AssignmentFieldGroup title={detailTitle} fields={dynamicOwnerFields} form={props.form} onChange={update} />
@@ -6991,6 +7024,23 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
       </CardContent>
     </Card>
   );
+}
+
+// The list belongs to the last query: once the service ID is edited to something else, it is hidden.
+function siebelMatchesApply(matches: SiebelLookupMatch[], serviceId: string) {
+  const wanted = serviceId.trim().toLowerCase();
+  return Boolean(wanted) && matches.some((match) => (match.service_id || "").toLowerCase().includes(wanted) || wanted.includes((match.service_id || "").toLowerCase()));
+}
+
+function siebelMatchLabel(match: SiebelLookupMatch) {
+  const fields = match.assignment;
+  return [
+    match.service_id || fields.service_id,
+    fields.customer_name || fields.organization_name,
+    match.order_number ? `Order ${match.order_number}` : "",
+    fields.full_name,
+    fields.city,
+  ].filter(Boolean).join(" · ");
 }
 
 function Select({ value, values, labels, onChange }: { value: string; values: string[]; labels?: Record<string, string>; onChange: (value: string) => void }) {

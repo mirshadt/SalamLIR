@@ -552,12 +552,21 @@ class SiebelLookupRequest(BaseModel):
     order_number: str = ""
 
 
+class SiebelLookupMatch(BaseModel):
+    service_id: str = ""
+    order_number: str = ""
+    assignment: dict[str, str] = {}
+    raw: dict[str, str] = {}
+
+
 class SiebelLookupResponse(BaseModel):
     service_id: str = ""
     order_number: str = ""
     found: bool
-    assignment: dict[str, str] = {}
+    assignment: dict[str, str] = {}  # the best match (exact service ID first); see matches when there are several
     raw: dict[str, str] = {}
+    matches: list[SiebelLookupMatch] = []
+    truncated: bool = False
     message: str = ""
 
 
@@ -7901,17 +7910,43 @@ def fetch_siebel_business_customer(service_id: str) -> SiebelLookupResponse:
         with siebel_connection:
             cursor = siebel_connection.cursor()
             cursor.execute(query, service_id=f"%{service_id}%")
-            row = cursor.fetchone()
-            if row is None:
+            rows = cursor.fetchmany(SIEBEL_LOOKUP_MAX_MATCHES + 1)
+            if not rows:
                 return SiebelLookupResponse(service_id=service_id, found=False, message="No Siebel customer details found for this service ID")
             columns = [str(column[0]) for column in cursor.description]
-            raw = {column: serialize_siebel_value(value) for column, value in zip(columns, row)}
+            raws = [{column: serialize_siebel_value(value) for column, value in zip(columns, row)} for row in rows]
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Siebel lookup failed: {exc}") from exc
-    patch = assignment_patch_from_siebel_row(raw, service_id)
-    return SiebelLookupResponse(service_id=service_id, order_number=patch.get("siebel_order_number", ""), found=True, assignment=patch, raw=raw, message="Siebel customer details fetched")
+    truncated = len(raws) > SIEBEL_LOOKUP_MAX_MATCHES
+    matches = siebel_lookup_matches(raws[:SIEBEL_LOOKUP_MAX_MATCHES], service_id)
+    best = matches[0]
+    message = "Siebel customer details fetched" if len(matches) == 1 else (
+        f"{len(matches)}{'+' if truncated else ''} Siebel rows match service ID {service_id}; choose one"
+    )
+    return SiebelLookupResponse(
+        service_id=service_id, order_number=best.order_number, found=True, assignment=best.assignment, raw=best.raw,
+        matches=matches, truncated=truncated, message=message,
+    )
+
+
+SIEBEL_LOOKUP_MAX_MATCHES = 50
+
+
+def siebel_lookup_matches(raws: list[dict[str, str]], service_id: str) -> list[SiebelLookupMatch]:
+    """Every distinct Siebel row for the (LIKE) service ID, an exact service ID match first."""
+    matches: list[SiebelLookupMatch] = []
+    seen: set[str] = set()
+    for raw in raws:
+        patch = assignment_patch_from_siebel_row(raw, service_id)
+        if patch["siebel_payload_hash"] in seen:
+            continue
+        seen.add(patch["siebel_payload_hash"])
+        matches.append(SiebelLookupMatch(service_id=patch.get("service_id", ""), order_number=patch.get("siebel_order_number", ""), assignment=patch, raw=raw))
+    wanted = service_id.strip().casefold()
+    matches.sort(key=lambda match: match.service_id.strip().casefold() != wanted)  # stable: Siebel order otherwise
+    return matches
 
 
 def apply_bss_delta_to_assignment(connection: sqlite3.Connection, assignment: Assignment, patch: dict[str, str]) -> tuple[Assignment, list[BssSyncAuditRecord], bool]:

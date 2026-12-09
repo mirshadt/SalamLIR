@@ -358,12 +358,20 @@ export type SiebelConnectionTestResponse = {
   dsn: string;
   tested_at: string;
 };
+export type SiebelLookupMatch = {
+  service_id: string;
+  order_number: string;
+  assignment: Partial<AssignmentPayload>;
+  raw: Record<string, string>;
+};
 export type SiebelLookupResponse = {
   service_id: string;
   order_number: string;
   found: boolean;
   assignment: Partial<AssignmentPayload>;
   raw: Record<string, string>;
+  matches?: SiebelLookupMatch[];
+  truncated?: boolean;
   message: string;
 };
 
