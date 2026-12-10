@@ -146,6 +146,8 @@ Assignment Management supports:
 - Creating the assignment
 - Suspending, resuming, refreshing BSS, or releasing existing assignments
 
+Individual customer details ask for **accessTechnology** and **regionId** (a CST region list), the two attributes CST receives for an Individual record; Create Assignment stays disabled until both are chosen. Switching the target from Business to Individual or Internal clears the pending-BSS placeholders (customer, region, service description and so on) instead of carrying them over.
+
 ### 8.2.1 Loading New IP Assignments in Bulk
 
 Template: **Bulk Operations > Bulk Import: Assignments / Reservations > Download Template** (same file as `scripts/templates/new_ip_assignment_iptool_template.csv`). It is the IP Tool export layout plus optional columns that make each row ready for CST without a Siebel export: `CR Number`, `Unified Number`, `Contact Name`, `Mobile Number`, `Email`, `ID Number`, `City`, `Region`, `Assignment Date` (defaults to today).
