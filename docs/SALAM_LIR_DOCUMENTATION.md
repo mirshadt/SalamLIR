@@ -434,7 +434,7 @@ SendLIR and UpdateLIR carry only the attributes of the record's CST assignment s
 | 1 Unassigned | nothing (SendLIR: transactionId, ipSubnet, asn, ipVersionId, assignmentStatusId; UpdateLIR: transactionId, assignmentStatusId) |
 | 2 Internal | serviceDescription |
 | 3 Business | organizationName, organizationId, customerTypeId, regionId, cityId, contact (fullName, mobileNumber, idNumber, email), assignmentDate, updateDate, description |
-| 4 Individual | regionId, accessTechnologyId (no cityId, contact, assignmentDate, updateDate or description) |
+| 4 Individual | accessTechnologyId only (required; no regionId, cityId, contact, assignmentDate, updateDate or description) |
 
 serviceDescription is sent for Internal only and accessTechnologyId for Individual only. An organization CST received earlier for a record that is now Unassigned does not count as a difference needing an UpdateLIR.
 
