@@ -1,7 +1,7 @@
 """CST SendLIR/UpdateLIR attributes follow the assignment status only.
 
 1 Unassigned: key fields only; 2 Internal: + serviceDescription; 3 Business: + organization, customerTypeId,
-region/city, contact, dates; 4 Individual: + region/city, accessTechnologyId, contact, dates."""
+region/city, contact, dates; 4 Individual: + regionId, accessTechnologyId."""
 import unittest
 from ipaddress import ip_network
 
@@ -43,12 +43,12 @@ class CstPayloadByStatusTest(unittest.TestCase):
             self.assertEqual(set(sent["contact"]), {"fullName", "mobileNumber", "idNumber", "email"})
             self.assertFalse({"serviceDescription", "accessTechnologyId"} & set(sent), operation)
 
-    def test_individual_sends_access_technology(self):
-        for operation in ("SEND", "UPDATE"):
-            sent = record(4, operation)
-            self.assertEqual(sent["accessTechnologyId"], 1)
-            self.assertTrue({"regionId", "contact", "assignmentDate", "updateDate"} <= set(sent), operation)
-            self.assertFalse({"serviceDescription", "organizationName", "organizationId", "customerTypeId"} & set(sent), operation)
+    def test_individual_sends_region_and_access_technology_only(self):
+        with_description = resource(4).model_copy(update={"description": "Home user"})
+        self.assertEqual(set(record(4)), {"transactionId", "ipSubnet", "asn", "ipVersionId", "assignmentStatusId", "regionId", "accessTechnologyId"})
+        update = app.cst_payload_for_resource(with_description, "UPDATE", "tx-1", "c")["data"][0]
+        self.assertEqual(set(update), {"transactionId", "assignmentStatusId", "regionId", "accessTechnologyId"})
+        self.assertEqual(update["accessTechnologyId"], 1)
 
     def test_unassigned_fingerprint_ignores_old_organization(self):
         sent_before = {"data": [{"assignmentStatusId": 1, "organizationName": "Alpha"}]}

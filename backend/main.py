@@ -3085,7 +3085,7 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
         #   1 Unassigned: the record key fields only
         #   2 Internal:   + serviceDescription (the only status that carries it)
         #   3 Business:   + organization, customerTypeId, region/city, contact, dates
-        #   4 Individual: + region/city, accessTechnologyId (the only status that carries it), contact, dates
+        #   4 Individual: + regionId, accessTechnologyId (the only status that carries it); no city, contact, dates or description
         record = {
             "transactionId": transaction_id,
             "ipSubnet": resource.cidr,
@@ -3107,15 +3107,16 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
                 record["organizationId"] = str(resource.organization_id).strip()
             customer_type_id = cst_int_value(resource.customer_type_id)
             record["customerTypeId"] = customer_type_id if customer_type_id in {1, 2} else CST_FALLBACK_CUSTOMER_TYPE_ID
-        description = cst_clean_description(resource.description)
-        if str(description or "").strip():
-            record["description"] = str(description).strip()
-        if not business:
-            access_technology_id = cst_int_value(resource.access_technology_id)
-            record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
         region_id = cst_payload_region_id(resource)
         if region_id is not None:
             record["regionId"] = region_id
+        if not business:
+            access_technology_id = cst_int_value(resource.access_technology_id)
+            record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
+            return envelope()
+        description = cst_clean_description(resource.description)
+        if str(description or "").strip():
+            record["description"] = str(description).strip()
         city_id = cst_payload_city_id(resource)
         if city_id is not None:
             record["cityId"] = city_id
@@ -3163,25 +3164,14 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
         elif status_id == 2:
             record["serviceDescription"] = cst_payload_service_description(resource, status_id)
         elif status_id == 4:
+            # Individual: region and access technology only (no city, contact, dates or description).
             region_id = cst_payload_region_id(resource)
             if region_id is not None:
                 record["regionId"] = region_id
-            city_id = cst_payload_city_id(resource)
-            if city_id is not None:
-                record["cityId"] = city_id
             access_technology_id = cst_int_value(resource.access_technology_id)
             record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
-            contact = {
-                "fullName": cst_payload_full_name(resource, require_default=False),
-                "mobileNumber": cst_payload_mobile_number(resource),
-                "idNumber": normalize_cst_id_number(resource.id_number) or CST_FALLBACK_ID_NUMBER,
-                "email": cst_payload_email(resource.email),
-            }
-            contact = {key: value for key, value in contact.items() if value}
-            if contact:
-                record["contact"] = contact
         description = cst_clean_description(resource.description)
-        if str(description or "").strip() and status_id != 1:
+        if str(description or "").strip() and status_id not in (1, 4):
             record["description"] = str(description).strip()
         # CST UpdateLIR (3.2): send every permitted attribute of the record (as SendLIR would) so a
         # reassignment replaces all customer details and an unassign (status 1) carries no customer data.
