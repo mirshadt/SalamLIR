@@ -3085,7 +3085,7 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
         #   1 Unassigned: the record key fields only
         #   2 Internal:   + serviceDescription (the only status that carries it)
         #   3 Business:   + organization, customerTypeId, region/city, contact, dates
-        #   4 Individual: + accessTechnologyId only (the only status that carries it)
+        #   4 Individual: + regionId (mandatory) and accessTechnologyId (the only status that carries it)
         record = {
             "transactionId": transaction_id,
             "ipSubnet": resource.cidr,
@@ -3107,13 +3107,13 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
                 record["organizationId"] = str(resource.organization_id).strip()
             customer_type_id = cst_int_value(resource.customer_type_id)
             record["customerTypeId"] = customer_type_id if customer_type_id in {1, 2} else CST_FALLBACK_CUSTOMER_TYPE_ID
+        region_id = cst_payload_region_id(resource)
+        if region_id is not None:
+            record["regionId"] = region_id
         if not business:
             access_technology_id = cst_int_value(resource.access_technology_id)
             record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
             return envelope()
-        region_id = cst_payload_region_id(resource)
-        if region_id is not None:
-            record["regionId"] = region_id
         description = cst_clean_description(resource.description)
         if str(description or "").strip():
             record["description"] = str(description).strip()
@@ -3164,7 +3164,10 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
         elif status_id == 2:
             record["serviceDescription"] = cst_payload_service_description(resource, status_id)
         elif status_id == 4:
-            # Individual: access technology only.
+            # Individual: region (mandatory) and access technology only.
+            region_id = cst_payload_region_id(resource)
+            if region_id is not None:
+                record["regionId"] = region_id
             access_technology_id = cst_int_value(resource.access_technology_id)
             record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
         description = cst_clean_description(resource.description)
@@ -3322,6 +3325,8 @@ def cst_data_quality_issues(resource: ResourceRecord, operation: str, payload: d
         if not str(record.get("serviceDescription") or resource.service_description or "").strip():
             issues.append("serviceDescription is required for Internal assignment")
     elif assignment_status_id == 4:
+        if record.get("regionId") not in {item_id for item_id, _name in CST_REGION_ROWS}:
+            issues.append("regionId is required and must map to a CST region for Individual assignment")
         access_technology_id = record.get("accessTechnologyId")
         if access_technology_id not in CST_ACCESS_TECHNOLOGY_BY_ID:
             issues.append("accessTechnologyId is required for Individual assignment")
@@ -3331,6 +3336,8 @@ def cst_data_quality_issues(resource: ResourceRecord, operation: str, payload: d
         if not str(record.get("serviceDescription") or resource.service_description or "").strip():
             issues.append("serviceDescription is required for Internal assignment")
     elif ownership_type == "INDIVIDUAL":
+        if record.get("regionId") not in {item_id for item_id, _name in CST_REGION_ROWS}:
+            issues.append("regionId is required and must map to a CST region for Individual assignment")
         access_technology_id = record.get("accessTechnologyId")
         if access_technology_id not in CST_ACCESS_TECHNOLOGY_BY_ID:
             issues.append("accessTechnologyId is required for Individual assignment")
