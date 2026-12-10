@@ -358,12 +358,20 @@ export type SiebelConnectionTestResponse = {
   dsn: string;
   tested_at: string;
 };
+export type SiebelLookupMatch = {
+  service_id: string;
+  order_number: string;
+  assignment: Partial<AssignmentPayload>;
+  raw: Record<string, string>;
+};
 export type SiebelLookupResponse = {
   service_id: string;
   order_number: string;
   found: boolean;
   assignment: Partial<AssignmentPayload>;
   raw: Record<string, string>;
+  matches?: SiebelLookupMatch[];
+  truncated?: boolean;
   message: string;
 };
 
@@ -383,6 +391,7 @@ export type BssDeltaSyncResponse = {
   checked: number;
   updated: number;
   unchanged: number;
+  ambiguous?: number;
   failed: number;
   audit: BssSyncAuditRecord[];
   message: string;
@@ -433,11 +442,47 @@ export type RipeDiscoveredRootPool = {
   object_href: string;
 };
 
+export type RipeAllocationDiscrepancy = {
+  id: string;
+  pool_cidr: string;
+  pool_uuid: string;
+  case_type: "WHOLE_POOL" | "SUBNETTED" | "FULLY_SOLD" | string;
+  status: "PENDING_CONFIRMATION" | "READY" | "BLOCKED" | "APPLYING" | "APPLIED" | "RESOLVED" | string;
+  kept: string[];
+  sold: string[];
+  cst_records: Array<{ cidr: string; transactionId: string; part: string; cstStatus: string }>;
+  plan: Array<{ operation: string; cidr: string; transactionId: string; reason: string }>;
+  blockers: string[];
+  seen_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  confirmed_at: string;
+  applied_at: string;
+  batch_id: string;
+  message: string;
+};
+
 export type RipeDiscoveryResponse = {
   maintainer: string;
   rows: RipeDiscoveredRootPool[];
   message: string;
+  discrepancies?: RipeAllocationDiscrepancy[];
 };
+
+export async function getRipeAllocationDiscrepancies() {
+  const { data } = await api.get<RipeAllocationDiscrepancy[]>("/ripe/allocation-discrepancies");
+  return data;
+}
+
+export async function confirmRipeAllocationDiscrepancy(id: string) {
+  const { data } = await api.post<RipeAllocationDiscrepancy>(`/ripe/allocation-discrepancies/${id}/confirm`);
+  return data;
+}
+
+export async function applyRipeAllocationDiscrepancy(id: string) {
+  const { data } = await api.post<RipeAllocationDiscrepancy>(`/ripe/allocation-discrepancies/${id}/apply`, null, { timeout: 10 * 60 * 1000 });
+  return data;
+}
 
 export type RipePushResponse = {
   success: boolean;

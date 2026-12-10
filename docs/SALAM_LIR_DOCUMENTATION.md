@@ -277,8 +277,9 @@ In Assignment Management, for business customer assignment:
 1. Enter BSS service ID.
 2. Click Query Siebel.
 3. The API calls Siebel using `service_id`.
-4. Returned data is mapped into the assignment form.
-5. The user reviews and creates the assignment.
+4. If one Siebel row matches, its data is mapped into the assignment form. If several rows match (the query is a LIKE on the service ID), a dropdown lists them (service ID, customer, order number, contact, city), with an exact service ID match first. Customer details from an earlier lookup are cleared and Create Assignment is disabled until the user chooses a row; choosing another row clears every Siebel field first, so nothing from the previous row remains. Up to 50 rows are listed; rows that map to the same customer fields are shown once. The list disappears when the service ID is edited, after an assignment is created, or when the assignment is no longer for a business customer. When no row matches, the customer fields are cleared. The response carries the rows in `matches`.
+5. Refresh BSS and BSS Delta Sync pick the row for an existing assignment by its saved Siebel order number, else the single row with exactly its service ID (a lone match is used as before). Otherwise the assignment is skipped as **ambiguous**: nothing changes locally, no CST UpdateLIR is queued, and the BSS sync audit records the reason. The sync summary counts ambiguous assignments separately.
+6. The user reviews and creates the assignment.
 
 Endpoint:
 
@@ -523,6 +524,29 @@ Public allocated pools should be synchronized from RIPE. Local Register Subnet i
 - RIPE allocated pools
 - RIPE assignment report
 - RIPE push/removal workflows
+
+### 12.4 RIPE Allocation Discrepancies (allocation reduced / sold)
+
+Every **Discover RIPE Pools** run compares CST-synced local root pools with RIPE:
+
+- **Kept** = RIPE ranges under the maintainer (ITC-NOC-MNT) with status **ALLOCATED PA**. Everything else in a local pool is **sold** (another maintainer, another status, or no object). Sold ranges are hidden from the discovery list.
+- A pool is only judged when at least one qualifying RIPE range overlaps it; a pool with nothing qualifying counts as **fully sold** only if it was synced as ALLOCATED PA (an ASSIGNED PI pool such as KFMC is never flagged). An empty or failed RIPE answer produces no findings.
+- Each finding is **Seen once** until it shows up again in a discovery run at least an hour after the sighting that was last counted (frequent runs do not push it away; an immediate re-run does not count) or is **confirmed** by the reviewer; only then is it **Ready**.
+- Findings are only computed when both RIPE maintainer queries (mnt-by and mnt-lower) succeeded; a failed query would make healthy pools look sold. When that happens the discovery message says the findings were not re-evaluated.
+- Apply needs RIPE evidence at most 24 hours old (last discovery that saw the finding); otherwise run Discover RIPE Pools again.
+
+| Case | CST holds | Apply |
+| --- | --- | --- |
+| Whole pool in CST | one record equal to the pool | DeleteLIR the pool record, then SendLIR each kept part (Unassigned, new Transaction IDs) |
+| Subnetted in CST | several records | records fully in the kept part: no change; records in the sold part: DeleteLIR; a record crossing the boundary: DeleteLIR, then SendLIR its kept portion |
+| Fully sold | anything | DeleteLIR every record |
+
+**Blocked** while:
+- any active assignment (business or internal, reservations included) or a CST record still assigned lies in the sold part; business assignments are never changed;
+- anything inside the pool is not in sync with CST (not sent yet, changes not sent, or a CST job waiting/failed): sync it first, so the reduction starts from what CST really holds. Free blocks entirely in the sold part are exempt: they are dropped locally and their waiting or failed CST jobs are removed on Apply (only a job running right now blocks);
+- a sub-pool in the sold part holds assignments (an assigned sub-pool cannot be sold), or a sub-pool crosses the sold/kept boundary. Sub-pools in the kept part stay unchanged; a sub-pool exactly equal to a kept part becomes that kept pool (no duplicate CIDR).
+
+On Apply the plan is recomputed (if CST records changed since the review, Apply stops) and a **full live CST check** runs: every GetLIRData page is pulled (body `{"pageNumber", "pageSize": 1000}`, records in `data.lirDataList`, paging by `data.pagination.hasMoreData` / `pageCount`, the record count checked against `totalRecords`), paced by the CST hourly limit and never while a push runs. The pool-level records in the pool (pool, free blocks, internal) must match live CST exactly: none missing, same subnet; business and individual records known locally are not compared; any live record in the pool the local LIR does not know blocks, whatever its status. A failed or malformed page, a CST record without subnet or Transaction ID (it cannot be placed, so it is named and stops Apply), GetLIR disabled, or a disabled CST connection stops Apply. A CST job running on a record the plan deletes blocks; waiting or failed jobs on those records (and on subnets removed locally) are dropped on Apply, so they never race the new chain. Apply runs in the background (the paced pull can outlast a web request): it claims the finding in one step, so a second click is refused, and the row shows **Applying…** and then **Applied**, or returns to Ready with the reason ("Apply stopped: …"). If the API restarts during an apply, the row goes back to Ready ("Previous apply was interrupted") at start-up, or when it has been Applying for over 30 minutes; the plan is re-checked on the next Apply. An apply the running API process is still working on is never reset this way, however long its paced live check takes. Apply holds the CST push lock from the live check until its local changes are saved, so no push can send an old job in between; while a push runs, Apply stops with "A CST push is running". After Applied the discovery table refreshes. Locally the pool is archived and replaced by its kept parts (children re-linked, free blocks in the sold part removed); in CST one ordered chain (workflow RIPE_ALLOCATION_REDUCED) is queued, sent when pending jobs are pushed. Example: 93.191.104.0/21 with only 93.191.104.0/22 still ALLOCATED PA becomes DeleteLIR 93.191.104.0/21 > SendLIR 93.191.104.0/22. API: `GET /ripe/allocation-discrepancies`, `POST /ripe/allocation-discrepancies/{id}/confirm`, `POST /ripe/allocation-discrepancies/{id}/apply`.
 
 ## 13. Database Overview
 

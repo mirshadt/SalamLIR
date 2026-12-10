@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState, type UIEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -64,6 +64,10 @@ import {
   getRegistryCoverageAssignments,
   getAuditEvents,
   getBulkBatches,
+  confirmRipeAllocationDiscrepancy,
+  getRipeAllocationDiscrepancies,
+  applyRipeAllocationDiscrepancy,
+  type RipeAllocationDiscrepancy,
   resubmitFailedBulkRows,
   getConflicts,
   acceptConflictAssignment,
@@ -101,6 +105,7 @@ import {
   ResourceRecord,
   SiebelConfig,
   SiebelConfigPayload,
+  SiebelLookupMatch,
   SiebelLookupResponse,
   retryCstJob,
   retryFailedCstBatch,
@@ -889,6 +894,11 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [activeRegistryPanel, setActiveRegistryPanel] = useState<RegistryPanelId>("subnet-navigator");
   const [poolForm, setPoolForm] = useState({ cidr: "10.24.0.0/16", name: "Private IPv4 Allocation", region: "Riyadh", description: "Private allocation registered locally. Public allocations are synchronized from RIPE." });
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
+  // Several Siebel rows can match one (LIKE) service ID: the user picks one before the form is filled.
+  const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
+  useEffect(() => {
+    if (assignmentForm.assignment_target_type !== "business_customer") setSiebelMatches((current) => (current.length ? [] : current));
+  }, [assignmentForm.assignment_target_type]);
   const [poolAssignmentDraft, setPoolAssignmentDraft] = useState<PoolAssignmentDraft>({ selectionMode: "subnet", parentPoolId: "", poolSearch: "", startIp: "", endIp: "", prefix: "24" });
   const [reservationForm, setReservationForm] = useState({ cidr: "5.42.225.0/24", purpose: "Enterprise Expansion", requestedBy: "", expiryDate: "", notes: "" });
   const [splitForm, setSplitForm] = useState({ poolId: "", search: "", prefix: "24", direction: "start" as PartitionDirection });
@@ -1281,6 +1291,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     try {
       payload = buildAssignmentPayload(assignmentForm, poolAssignmentDraft, resources);
       const { data } = await api.post<Assignment>("/assignments", payload);
+      setSiebelMatches([]);
       refresh();
       setNotice({
         title: "Assignment Created",
@@ -1743,7 +1754,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                 poolDraft={poolAssignmentDraft}
                 onForm={setAssignmentForm}
                 onPoolDraft={setPoolAssignmentDraft}
-                onAssign={() => setConfirm({
+                onAssign={() => siebelChoicePending(siebelMatches, assignmentForm) ? setNotice({ title: "Choose Siebel Row", detail: "Several Siebel rows match this service ID. Choose one before creating the assignment." }) : setConfirm({
                   title: "Create assignment",
                   detail: `Assign ${assignmentPreviewCidr(assignmentForm, poolAssignmentDraft, resources)} to ${assignmentForm.customer_name || assignmentForm.internal_application_name}?`,
                   action: () => { void submitAssignment(); }
@@ -1808,22 +1819,29 @@ ${errorMessage(error)}`
                   void assignmentsQuery.refetch();
                   void registryAssignmentsQuery.refetch();
                   void poolsQuery.refetch();
-                  setNotice({ title: "BSS Delta Sync", detail: `${data.message}: ${data.updated} updated, ${data.unchanged} unchanged, ${data.failed} failed.` });
+                  setNotice({ title: "BSS Delta Sync", detail: `${data.message}. ${data.updated} updated, ${data.unchanged} unchanged, ${data.ambiguous ?? 0} ambiguous (skipped), ${data.failed} failed.` });
                 })}
+                siebelMatches={siebelMatches}
                 onLookupSiebelService={(serviceId) => run(async () => {
+                  setSiebelMatches([]);
                   const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId });
                   if (!data.found) {
-                    setNotice({ title: "Siebel Lookup", detail: data.message || `No details found for service ID ${serviceId}.` });
+                    // Details of an earlier lookup must not stay with this service ID.
+                    setAssignmentForm((current) => clearSiebelFields(current));
+                    setNotice({ title: "Siebel Lookup", detail: `${data.message || `No details found for service ID ${serviceId}.`} Customer details were cleared.` });
                     return;
                   }
-                  setAssignmentForm((current) => ({
-                    ...current,
-                    ...data.assignment,
-                    assignment_target_type: "business_customer",
-                    service_id: data.assignment.service_id || serviceId
-                  }));
+                  const matches = data.matches?.length ? data.matches : [{ service_id: data.service_id, order_number: data.order_number, assignment: data.assignment, raw: data.raw }];
+                  if (matches.length > 1) {
+                    setAssignmentForm((current) => clearSiebelFields(current));
+                    setSiebelMatches(matches);
+                    setNotice({ title: "Choose Siebel Row", detail: `${matches.length}${data.truncated ? "+" : ""} Siebel rows match service ID ${serviceId}. Choose one from the list under the service ID; customer details stay empty and Create Assignment is disabled until you do.` });
+                    return;
+                  }
+                  setAssignmentForm((current) => applySiebelRow(current, matches[0], serviceId));
                   setNotice({ title: "Siebel Details Loaded", detail: `Business customer details were populated for service ID ${serviceId}.` });
                 })}
+                onSelectSiebelMatch={(match) => setAssignmentForm((current) => applySiebelRow(current, match, current.service_id))}
               />
             ) : null}
             {view === "capacity" ? <CapacityManagement resources={resources} /> : null}
@@ -2019,7 +2037,7 @@ ${errorMessage(error)}`
                   void registryAssignmentsQuery.refetch();
                   void poolsQuery.refetch();
                   void auditQuery.refetch();
-                  setNotice({ title: "BSS Delta Sync", detail: `Checked ${data.checked}. Updated ${data.updated}, unchanged ${data.unchanged}, failed ${data.failed}.` });
+                  setNotice({ title: "BSS Delta Sync", detail: `Checked ${data.checked}. Updated ${data.updated}, unchanged ${data.unchanged}, ambiguous (skipped) ${data.ambiguous ?? 0}, failed ${data.failed}.` });
                 })}
                 onImportRipePools={() => run(async () => {
                   const { data } = await api.post("/ripe/allocated-pools/bulk", { csv_text: ripePoolCsv, file_name: "ripe-allocated-pools.csv" });
@@ -2448,6 +2466,9 @@ function ResourceRegistry(props: {
           onSyncCstLir={props.onSyncCstLir}
         />
       ) : null}
+      {activeRegistryPanel === "lir-discovery" && props.ripeDiscoveryResult ? (
+        <RipeAllocationDiscrepancies items={props.ripeDiscoveryResult.discrepancies ?? NO_RIPE_DISCREPANCIES} onApplied={props.onDiscoverRipePools} />
+      ) : null}
 
       {activeRegistryPanel === "ripe-worklist" ? (
         <RipeSyncWorklist resources={props.resources} activeResourceId={props.ripePushResourceId} onOpen={props.onOpen} onPushToRipe={props.onPushToRipe} onRefresh={props.onRefresh} />
@@ -2479,6 +2500,177 @@ function RegistryPanelButton({ active, disabled = false, icon, label, onClick }:
     </button>
   );
 }
+const NO_RIPE_DISCREPANCIES: RipeAllocationDiscrepancy[] = [];
+
+const RIPE_DISCREPANCY_STATUS_LABEL: Record<string, string> = {
+  PENDING_CONFIRMATION: "Seen once: confirm or rediscover",
+  READY: "Ready to apply",
+  APPLYING: "Applying…",
+  BLOCKED: "Blocked",
+  APPLIED: "Applied",
+  RESOLVED: "No longer detected",
+};
+
+const RIPE_DISCREPANCY_CASE_LABEL: Record<string, string> = {
+  WHOLE_POOL: "Whole pool in CST",
+  SUBNETTED: "Subnetted in CST",
+  FULLY_SOLD: "Fully sold",
+};
+
+function RipeAllocationDiscrepancies({ items, onApplied }: { items: RipeAllocationDiscrepancy[]; onApplied: () => void }) {
+  const [rows, setRows] = useState<RipeAllocationDiscrepancy[]>(items);
+  // Stops the apply follow-up loop when the panel is left; the apply itself keeps running on the server.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const [busyId, setBusyId] = useState("");
+  const [message, setMessage] = useState("");
+  const [openId, setOpenId] = useState("");
+  useEffect(() => setRows(items), [items]);
+  const visible = rows.filter((row) => row.status !== "RESOLVED");
+  const replace = (updated: RipeAllocationDiscrepancy) => setRows((current) => current.map((row) => (row.id === updated.id ? updated : row)));
+  const act = async (row: RipeAllocationDiscrepancy, action: "confirm" | "apply") => {
+    if (action === "apply") {
+      const steps = row.plan.map((step) => `${step.operation === "DELETE" ? "DeleteLIR" : "SendLIR"} ${step.cidr}`).join("\n");
+      if (!window.confirm(`Apply the RIPE reduction for ${row.pool_cidr}?\n\nLocal pool becomes: ${row.kept.join(", ") || "nothing (fully sold)"}\nRemoved (sold): ${row.sold.join(", ")}\n\nCST chain:\n${steps || "none"}`)) return;
+    }
+    setBusyId(row.id);
+    try {
+      if (action === "confirm") {
+        const updated = await confirmRipeAllocationDiscrepancy(row.id);
+        replace(updated);
+        setMessage(`${row.pool_cidr} confirmed: ${updated.status}`);
+      } else {
+        // Apply runs in the background (full live CST check); follow it until it settles.
+        replace(await applyRipeAllocationDiscrepancy(row.id));
+        setMessage(`${row.pool_cidr}: applying (live CST check in progress)…`);
+        let current: RipeAllocationDiscrepancy | undefined;
+        for (let attempt = 0; attempt < 400; attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 3000));
+          if (!mounted.current) return;
+          const all = await getRipeAllocationDiscrepancies();
+          current = all.find((item) => item.id === row.id);
+          if (current && current.status !== "APPLYING") break;
+        }
+        if (!mounted.current) return;
+        if (current) {
+          replace(current);
+          setMessage(`${row.pool_cidr}: ${current.message || current.status}`);
+          // The local pool changed: refresh the discovery table above.
+          if (current.status === "APPLIED") onApplied();
+        }
+      }
+    } catch (error) {
+      const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setMessage(`${row.pool_cidr}: ${detail || (error instanceof Error ? error.message : String(error))}`);
+    } finally {
+      if (mounted.current) setBusyId("");
+    }
+  };
+  const exportRows = () => downloadBlob(
+    `ripe-allocation-discrepancies-${today()}.csv`,
+    "text/csv;charset=utf-8",
+    buildSimpleCsv(
+      ["Pool", "Case", "Status", "Kept (RIPE ALLOCATED PA)", "Sold", "CST records", "Planned CST steps", "Blockers", "Seen", "Batch"],
+      rows.map((row) => [
+        row.pool_cidr, RIPE_DISCREPANCY_CASE_LABEL[row.case_type] ?? row.case_type, RIPE_DISCREPANCY_STATUS_LABEL[row.status] ?? row.status,
+        row.kept.join(" "), row.sold.join(" "), row.cst_records.map((record) => `${record.cidr} ${record.part} ${record.transactionId}`).join(" | "),
+        row.plan.map((step) => `${step.operation} ${step.cidr}`).join(" > "), row.blockers.join(" | "), String(row.seen_count), row.batch_id,
+      ]),
+    ),
+  );
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+          <div>
+            <CardTitle>RIPE Allocation Discrepancies</CardTitle>
+            <CardDescription>
+              CST-synced local pools holding space RIPE no longer allocates to Salam (kept = ALLOCATED PA under the maintainer; the rest is sold).
+              A finding is ready after two discovery runs or your confirmation. Apply replaces the local pool by its kept parts and queues one CST chain:
+              DeleteLIR the records covering sold space, then SendLIR the kept parts they covered. Subnetted pools keep their kept part unchanged.
+              Blocked while active assignments or assigned sub-pools are in the sold part, or anything in the pool is not in sync with CST.
+              Apply first pulls every GetLIR page and checks the pool-level records against live CST.
+            </CardDescription>
+          </div>
+          <Button variant="outline" onClick={exportRows} disabled={!rows.length}>
+            <FileDown className="h-4 w-4" />
+            Export CSV
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {message ? <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm">{message}</div> : null}
+        {!visible.length ? <p className="text-sm text-muted-foreground">No discrepancies: every CST-synced pool matches RIPE.</p> : (
+          <div className="overflow-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Local pool</TableHead>
+                  <TableHead>Case</TableHead>
+                  <TableHead>Kept (RIPE)</TableHead>
+                  <TableHead>Sold</TableHead>
+                  <TableHead>Planned CST steps</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visible.map((row) => (
+                  <Fragment key={row.id}>
+                    <TableRow>
+                      <TableCell className="font-semibold">
+                        <button type="button" className="flex items-center gap-1 text-left" onClick={() => setOpenId(openId === row.id ? "" : row.id)}>
+                          {openId === row.id ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+                          {row.pool_cidr}
+                        </button>
+                      </TableCell>
+                      <TableCell>{RIPE_DISCREPANCY_CASE_LABEL[row.case_type] ?? row.case_type}</TableCell>
+                      <TableCell>{row.kept.join(", ") || "-"}</TableCell>
+                      <TableCell>{row.sold.join(", ")}</TableCell>
+                      <TableCell className="text-xs">{row.plan.map((step) => `${step.operation === "DELETE" ? "DeleteLIR" : "SendLIR"} ${step.cidr}`).join(" > ") || "-"}</TableCell>
+                      <TableCell>
+                        <Badge variant={row.status === "READY" ? "success" : row.status === "BLOCKED" ? "warning" : row.status === "APPLIED" ? "default" : "muted"}>
+                          {RIPE_DISCREPANCY_STATUS_LABEL[row.status] ?? row.status}
+                        </Badge>
+                        {row.batch_id ? <span className="block font-mono text-xs text-muted-foreground">{row.batch_id}</span> : null}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          {row.status === "PENDING_CONFIRMATION" ? <Button size="sm" variant="outline" onClick={() => void act(row, "confirm")} disabled={busyId === row.id}>Confirm</Button> : null}
+                          {row.status === "READY" ? <Button size="sm" onClick={() => void act(row, "apply")} disabled={busyId === row.id}>{busyId === row.id ? <Loader2 className="h-4 w-4 animate-spin" /> : null}Apply</Button> : null}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                    {openId === row.id ? (
+                      <TableRow>
+                        <TableCell colSpan={7} className="bg-muted/20 text-xs">
+                          <div className="grid gap-2">
+                            {row.blockers.length ? <div><span className="font-semibold">Blockers:</span><ul className="ml-4 list-disc">{row.blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul></div> : null}
+                            <div><span className="font-semibold">CST records in the pool:</span>
+                              <ul className="ml-4 list-disc">{row.cst_records.map((record) => <li key={record.transactionId}>{record.cidr} ({record.part}, {record.cstStatus}) {record.transactionId}</li>)}</ul>
+                            </div>
+                            <div>Seen in {row.seen_count} discovery run(s){row.confirmed_at ? `, confirmed ${formatDateTime(row.confirmed_at)}` : ""}{row.applied_at ? `, applied ${formatDateTime(row.applied_at)}` : ""}.</div>
+                            {row.message ? <div>{row.message}</div> : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ) : null}
+                  </Fragment>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function RipePoolsDiscovery({
   result,
   status,
@@ -3186,6 +3378,8 @@ function AssignmentManagement(props: {
   onStatus: (assignment: Assignment, status: AssignmentStatus) => void;
   onRefreshSiebelAssignment: (assignment: Assignment) => void;
   onLookupSiebelService: (serviceId: string) => void;
+  siebelMatches: SiebelLookupMatch[];
+  onSelectSiebelMatch: (match: SiebelLookupMatch) => void;
 }) {
   const [workflow, setWorkflow] = useState<AssignmentWorkflow>("assign");
   const [partialAssignmentId, setPartialAssignmentId] = useState("");
@@ -3326,7 +3520,21 @@ function AssignmentManagement(props: {
               <Search className="h-4 w-4" />
               Query Siebel
             </Button>
-            <p className="text-xs text-muted-foreground md:col-span-2">Fetch business customer details from Siebel by service ID and populate the fields below. Customer ID is synced as data, not used as the key.</p>
+            {props.siebelMatches.length > 1 && siebelMatchesApply(props.siebelMatches, props.form.service_id) ? (
+              <label className="grid gap-1 md:col-span-2">
+                <span className="text-xs font-medium text-muted-foreground">{props.siebelMatches.length} Siebel rows match: choose one to fill in the details</span>
+                <Select
+                  value={String(props.siebelMatches.findIndex((match) => match.assignment.siebel_payload_hash && match.assignment.siebel_payload_hash === props.form.siebel_payload_hash))}
+                  values={props.siebelMatches.map((_match, index) => String(index))}
+                  labels={Object.fromEntries(props.siebelMatches.map((match, index) => [String(index), siebelMatchLabel(match)]))}
+                  onChange={(index) => {
+                    const match = props.siebelMatches[Number(index)];
+                    if (index !== "" && match) props.onSelectSiebelMatch(match);
+                  }}
+                />
+              </label>
+            ) : null}
+            <p className="text-xs text-muted-foreground md:col-span-2">Fetch business customer details from Siebel by service ID and populate the fields below. When several rows match, choose one from the list. Customer ID is synced as data, not used as the key.</p>
           </div>
         ) : null}
         <AssignmentFieldGroup title={detailTitle} fields={dynamicOwnerFields} form={props.form} onChange={update} />
@@ -3419,7 +3627,7 @@ function AssignmentManagement(props: {
             {assignmentDetailsPanel}
           </div>
           {workflow === "assign" ? (
-            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} />
+            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} blockedReason={siebelChoicePending(props.siebelMatches, props.form) ? "Choose a Siebel row first: several rows match this service ID." : ""} />
           ) : (
             <PartialReassignmentReviewCard
               summary={partialSummary}
@@ -3647,11 +3855,13 @@ type PartialReassignmentSummary = {
 function AssignmentReviewCard({
   summary,
   form,
-  onAssign
+  onAssign,
+  blockedReason = ""
 }: {
   summary: AssignmentDraftSummary;
   form: AssignmentPayload;
   onAssign: () => void;
+  blockedReason?: string;
 }) {
   const usable = summary.range ? (summary.range.prefix >= 31 ? summary.range.size : Math.max(0, summary.range.size - 2)) : 0;
   const remaining = summary.sourceSubnet && summary.range ? Math.max(0, summary.sourceSubnet.totalIps - summary.range.size) : 0;
@@ -3688,7 +3898,8 @@ function AssignmentReviewCard({
           After assignment, this CIDR will no longer be available for other use.
         </p>
       )}
-      <Button onClick={onAssign} disabled={!ready}>
+      {blockedReason ? <p className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-100">{blockedReason}</p> : null}
+      <Button onClick={onAssign} disabled={!ready || Boolean(blockedReason)}>
         Create Assignment
       </Button>
     </aside>
@@ -6953,6 +7164,63 @@ function EmptyState({ title, detail }: { title: string; detail: string }) {
       </CardContent>
     </Card>
   );
+}
+
+// The list belongs to the last query: once the service ID is edited to something else, it is hidden.
+function siebelMatchesApply(matches: SiebelLookupMatch[], serviceId: string) {
+  const wanted = serviceId.trim().toLowerCase();
+  return Boolean(wanted) && matches.some((match) => (match.service_id || "").toLowerCase().includes(wanted) || wanted.includes((match.service_id || "").toLowerCase()));
+}
+
+// Fields a Siebel row fills in. Before a row is applied they go back to the pending-BSS baseline, so
+// nothing from an earlier lookup or another row is left behind (a row only carries fields with a value).
+const SIEBEL_FILLED_FIELDS = [
+  "service_order_id", "bss_customer_id", "logical_resource_id", "service_instance_id", "service_instance_name", "service_type",
+  "service_category", "service_description", "product_specification_id", "product_specification_name", "product_offering_id",
+  "product_offering_name", "product_instance_id", "customer_id", "customer_name", "organization_name", "organization_id",
+  "customer_type", "customer_type_id", "customer_account_id", "customer_segment", "commercial_reg_id", "unified_number",
+  "contact_name", "contact_number", "contact_email", "full_name", "mobile_number", "id_number", "email", "region", "region_id",
+  "city", "city_id", "site", "site_id", "location_name", "access_technology", "access_technology_id", "l3_service", "service",
+  "siebel_order_number", "siebel_last_sync_at", "siebel_last_checked_at", "siebel_payload_hash", "siebel_payload_json",
+] as const;
+
+function clearSiebelFields(form: AssignmentPayload): AssignmentPayload {
+  const cleared: Record<string, unknown> = { ...form };
+  const baseline = { ...emptyAssignment, ...pendingBssBusinessDefaults } as Record<string, unknown>;
+  for (const key of SIEBEL_FILLED_FIELDS) {
+    if (key in baseline) cleared[key] = baseline[key];
+  }
+  return cleared as AssignmentPayload;
+}
+
+function applySiebelRow(form: AssignmentPayload, match: SiebelLookupMatch, typedServiceId: string): AssignmentPayload {
+  return {
+    ...clearSiebelFields(form),
+    ...match.assignment,
+    assignment_target_type: "business_customer",
+    service_id: match.assignment.service_id || match.service_id || typedServiceId,
+  };
+}
+
+// Several rows matched and none has been chosen yet: the form must not be submitted.
+function siebelChoicePending(matches: SiebelLookupMatch[], form: AssignmentPayload) {
+  return (
+    form.assignment_target_type === "business_customer" &&
+    matches.length > 1 &&
+    siebelMatchesApply(matches, form.service_id) &&
+    !matches.some((match) => Boolean(match.assignment.siebel_payload_hash) && match.assignment.siebel_payload_hash === form.siebel_payload_hash)
+  );
+}
+
+function siebelMatchLabel(match: SiebelLookupMatch) {
+  const fields = match.assignment;
+  return [
+    match.service_id || fields.service_id,
+    fields.customer_name || fields.organization_name,
+    match.order_number ? `Order ${match.order_number}` : "",
+    fields.full_name,
+    fields.city,
+  ].filter(Boolean).join(" · ");
 }
 
 function Select({ value, values, labels, onChange }: { value: string; values: string[]; labels?: Record<string, string>; onChange: (value: string) => void }) {
