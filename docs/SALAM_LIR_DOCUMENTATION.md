@@ -170,7 +170,19 @@ Mapping: `Order Number` becomes `serviceId`; `Status` "Reserved" is loaded as as
 
 **Resubmitting failed rows.** Each bulk batch (assignment import, pool import, Bulk Release) keeps its uploaded file. When rows failed, Bulk Transaction History shows **Resubmit Failed (n)**: after fixing the cause (missing pool, data, CST readiness), it runs only the failed rows again as a new batch, with the original columns and options, linked to the first batch ("Resubmission of ..."). API: `POST /bulk/batches/{id}/resubmit-failed`. Batches loaded before this feature have no stored file and must be reloaded from a file.
 
-### 8.2.2 Deleted Assignments Report
+### 8.2.2 Editing an Assignment (Resource Summary)
+
+On the Resource Summary page of an assigned subnet, **Edit Assignment** opens the assignment's data for editing: customer and BSS fields (including those normally synced from Siebel), service and order references, contact and location, internal-use fields, and the assignment record (date, approvals, notes). The subnet, its assignment type (business, individual, internal), its status and all sync state cannot be edited; released or retired assignments cannot be edited. API: `PATCH /assignments/{id}` with `{"changes": {field: value}}`; any other field is refused.
+
+On save:
+
+- **CST holds the record** (a successful SendLIR/UpdateLIR): an UpdateLIR with the new data is created. It is sent at once with auto-execute, or waits in CST Sync Monitor under controlled sync. Older waiting UpdateLIRs for the subnet are replaced, since they carry the old data.
+- **CST has not received it yet**: a waiting SendLIR is replaced. Under controlled sync the subnet is sent from Create Migration Job with the new data; with auto-execute it is sent at once.
+- Data CST would reject is refused before anything is saved. An edit is refused while a CST job for the subnet is running, or while it is part of a pending partial reassignment.
+- **RIPE**: if the RIPE object already exists and what it shows (netname from organization/customer name, descr) changes, the assignment becomes **RIPE UPDATE PENDING** and appears in the RIPE Sync Worklist; its push replaces the object (`PUT /ripe/inetnum/{range}`). An object not yet created simply gets the new data on its first push.
+- The change is recorded in the audit log (Assignment Edited) with old and new values and the CST/RIPE outcome.
+
+### 8.2.3 Deleted Assignments Report
 
 **Reporting > Deleted Assignments Report** lists every assignment that was deleted, from the `deleted_assignments` audit table (API: `GET /reports/deleted-assignments?date_from=&date_to=&search=`). One row per assignment:
 

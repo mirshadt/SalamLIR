@@ -371,6 +371,19 @@ class StatusUpdate(BaseModel):
     status: str = Field(..., examples=["Quarantined"])
 
 
+class AssignmentEdit(BaseModel):
+    """Changed assignment fields only (field name -> new value). The subnet itself cannot change."""
+    changes: dict[str, str]
+
+
+class AssignmentEditResult(BaseModel):
+    assignment: Assignment
+    changed_fields: list[str] = []
+    cst: str = ""
+    ripe: str = ""
+    message: str = ""
+
+
 class PoolRange(BaseModel):
     cidr: str
     kind: str
@@ -5915,7 +5928,8 @@ CST_ALREADY_APPLIED_PREFIX = "Already applied in CST"
 # Only these NOT_REQUIRED jobs are taken out of batches: steps replaced by the termination rule, by a
 # newer migration batch, or already applied. Other NOT_REQUIRED history (e.g. private ranges) stays.
 CST_BATCH_DELETED_NOTE = "Removed: batch deleted from the CST Sync Monitor"
-CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE)
+CST_ASSIGNMENT_EDITED_NOTE = "Replaced: assignment data edited"
+CST_REMOVABLE_NOT_REQUIRED_REASONS = ("Not required: termination", "Replaced by migration batch", CST_ALREADY_APPLIED_PREFIX, CST_BATCH_DELETED_NOTE, CST_ASSIGNMENT_EDITED_NOTE)
 
 
 def reconcile_cst_ledger_status(connection: sqlite3.Connection) -> dict[str, int]:
@@ -6694,6 +6708,11 @@ def post_ripe_assignment(assignment: Assignment, config_row: sqlite3.Row) -> tup
     return result.success, result.status_code, result.message, result.response_body, result.request_object
 
 
+def update_ripe_assignment(assignment: Assignment, config_row: sqlite3.Row) -> tuple[bool, int, str, str, dict]:
+    result = ripe_service.update_assignment(ripe_api_config_from_row(config_row), assignment.model_dump())
+    return result.success, result.status_code, result.message, result.response_body, result.request_object
+
+
 def delete_ripe_assignment(assignment: Assignment, config_row: sqlite3.Row) -> tuple[bool, int, str, str, dict]:
     result = ripe_service.delete_assignment(ripe_api_config_from_row(config_row), assignment.start, assignment.end)
     return result.success, result.status_code, result.message, result.response_body, result.request_object
@@ -7276,7 +7295,7 @@ def dashboard_summary() -> DashboardSummary:
               AND status != 'RETIRED'
               AND (
                 source_entity_type = 'pool'
-                OR ripe_sync_status IN ('PENDING', 'FAILED', 'DECOMMISSION_PENDING')
+                OR ripe_sync_status IN ('PENDING', 'FAILED', 'DECOMMISSION_PENDING', 'UPDATE_PENDING')
               )
             """
         ).fetchone()[0] or 0)
@@ -7308,7 +7327,7 @@ def dashboard_summary() -> DashboardSummary:
               AND status != 'RETIRED'
               AND (
                 source_entity_type = 'pool'
-                OR ripe_sync_status IN ('PENDING', 'FAILED', 'DECOMMISSION_PENDING')
+                OR ripe_sync_status IN ('PENDING', 'FAILED', 'DECOMMISSION_PENDING', 'UPDATE_PENDING')
               )
             """
         ).fetchone()[0] or 0)
@@ -7864,8 +7883,11 @@ def push_assignment_to_ripe(assignment_id: str) -> RipePushResponse:
         raise HTTPException(status_code=404, detail="RIPE configuration not initialized")
 
     removing = assignment.status == "Retiring"
+    updating = not removing and str(assignment.ripe_sync_status or "").upper() == RIPE_UPDATE_PENDING
     success, status_code, message, response_body, request_object = (
-        delete_ripe_assignment(assignment, config_row) if removing else post_ripe_assignment(assignment, config_row)
+        delete_ripe_assignment(assignment, config_row) if removing
+        else update_ripe_assignment(assignment, config_row) if updating
+        else post_ripe_assignment(assignment, config_row)
     )
     new_status = "SUCCESS" if success else "FAILED"
     new_action_flag = "D" if success and removing else "S" if success else "F"
@@ -11491,6 +11513,119 @@ def get_bulk_batch(batch_id: str) -> BulkBatch:
     if row is None:
         raise HTTPException(status_code=404, detail="Bulk batch not found")
     return bulk_batch_from_row(row)
+
+
+RIPE_UPDATE_PENDING = "UPDATE_PENDING"
+# Never editable: the subnet, its type and lifecycle (own actions exist for those), sync state and Siebel metadata.
+ASSIGNMENT_LOCKED_FIELDS = {
+    "cidr", "assignment_status_id", "assignment_target_type", "status", "service_provider_id", "service_provider_name",
+    "action_flag", "cst_sync_status", "cst_sync_ready", "cst_validation_status", "cst_validation_errors", "cst_validation_warnings",
+    "migration_conflict_status", "migration_conflict_reason", "migration_conflict_group", "ripe_sync_status",
+    "resource_relationship_type", "resource_specification_id", "resource_specification_name", "resource_type", "resource_category",
+    "resource_role", "resource_lifecycle_state", "resource_usage_state", "resource_operational_state", "resource_administrative_state",
+    "siebel_last_sync_at", "siebel_last_checked_at", "siebel_payload_hash", "siebel_payload_json",
+}
+ASSIGNMENT_EDITABLE_FIELDS = {
+    name for name, field in AssignmentCreate.model_fields.items() if name not in ASSIGNMENT_LOCKED_FIELDS and field.annotation is str
+}
+
+
+@app.patch("/assignments/{assignment_id}", response_model=AssignmentEditResult)
+def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEditResult:
+    """Edit an assignment's data (never its subnet). A record CST holds gets an UpdateLIR; one CST has not
+    received yet is (re)sent with the new data; a RIPE object already created is flagged for a RIPE update."""
+    unknown = sorted(set(payload.changes) - ASSIGNMENT_EDITABLE_FIELDS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"These fields cannot be edited: {', '.join(unknown)}")
+    before = find_assignment(assignment_id)
+    changes = {field: value.strip() for field, value in payload.changes.items() if value.strip() != str(getattr(before, field, "") or "")}
+    if not changes:
+        return AssignmentEditResult(assignment=before, message="Nothing changed")
+    if before.status == "Retiring":
+        raise HTTPException(status_code=409, detail=f"{before.cidr} is being released; it cannot be edited")
+    if "assignment_date" in changes:
+        parsed_date = cst_parse_date(changes["assignment_date"])
+        if parsed_date is None:
+            raise HTTPException(status_code=400, detail=f"assignmentDate is not a date: {changes['assignment_date']}")
+        changes["assignment_date"] = parsed_date.date().isoformat()
+    with connect() as connection:
+        resource = assert_resource_can_change(connection, "assignment", assignment_id)
+        if resource is not None and connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status = 'RUNNING' LIMIT 1", (resource.resource_uuid,)).fetchone():
+            raise HTTPException(status_code=409, detail=f"A CST job for {before.cidr} is running; edit it when it has finished")
+        set_sql = ", ".join(f"{field} = :{field}" for field in changes)
+        connection.execute(f"UPDATE assignments SET {set_sql} WHERE id = :assignment_id", {**changes, "assignment_id": assignment_id})
+        after = assignment_from_row(connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone())
+
+        # RIPE: an object RIPE already holds is replaced when what it shows (netname, descr) changed.
+        ripe_note = "not applicable"
+        if network_of(after).is_global:
+            maintainer = "ITC-NOC-MNT"
+            old_object = ripe_service.assignment_object(before.model_dump(), maintainer)
+            new_object = ripe_service.assignment_object(after.model_dump(), maintainer)
+            ripe_state = str(after.ripe_sync_status or "").upper()
+            if old_object == new_object:
+                ripe_note = "no change to the RIPE object"
+            elif ripe_state in {"SUCCESS", "SYNCHRONIZED"}:
+                connection.execute("UPDATE assignments SET ripe_sync_status = ? WHERE id = ?", (RIPE_UPDATE_PENDING, assignment_id))
+                after = after.model_copy(update={"ripe_sync_status": RIPE_UPDATE_PENDING})
+                ripe_note = "RIPE update pending: push it from the RIPE Sync Worklist"
+            else:
+                ripe_note = f"RIPE {ripe_state.lower() or 'pending'}: the next push sends the new data"
+        resource = sync_assignment_resource(connection, after)
+
+        # CST
+        cst_note = "not applicable"
+        if resource_requires_cst(resource) and not cst_resource_deleted_from_cst(connection, resource):
+            validation_payload = cst_payload_for_resource(resource, "UPDATE", resource.transaction_id or "validation", "")
+            issues = [*cst_resource_integrity_issues(connection, resource), *cst_data_quality_issues(resource, "UPDATE", validation_payload)]
+            if issues:
+                raise HTTPException(status_code=400, detail=f"CST would reject this data: {'; '.join(issues)}")
+            timestamp = now_iso()
+            if cst_resource_reported_to_cst(connection, resource):
+                # Older waiting UpdateLIRs carry the old data: this one replaces them.
+                connection.execute(
+                    "UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid = ? AND operation = 'UPDATE' AND status IN ('PENDING', 'FAILED', 'BLOCKED') AND COALESCE(depends_on_job_id, '') = ''",
+                    (CST_ASSIGNMENT_EDITED_NOTE, timestamp, resource.resource_uuid),
+                )
+                remove_not_required_cst_jobs(connection)
+                jobs = create_cst_sync_jobs(connection, [(resource, "UPDATE")], "ASSIGNMENT_EDIT", queue_only=cst_controlled_sync(connection))
+                job = jobs[0] if jobs else None
+                cst_note = (
+                    "UpdateLIR queued in CST Sync Monitor" if job and cst_job_is_queued(job)
+                    else "UpdateLIR sent" if job and job.status == "SUCCESS"
+                    else f"UpdateLIR {job.status.lower()}: {job.last_error}" if job else "no CST job created"
+                )
+            else:
+                # CST has not received it: a waiting SendLIR carries the old data, so it is replaced.
+                chained = connection.execute(
+                    "SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'FAILED', 'BLOCKED') AND COALESCE(depends_on_job_id, '') != '' LIMIT 1",
+                    (resource.resource_uuid,),
+                ).fetchone()
+                if chained:
+                    raise HTTPException(status_code=409, detail=f"{before.cidr} is part of a pending CST partial reassignment; finish or delete that batch first")
+                connection.execute(
+                    "UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid = ? AND operation = 'SEND' AND status IN ('PENDING', 'FAILED', 'BLOCKED')",
+                    (CST_ASSIGNMENT_EDITED_NOTE, timestamp, resource.resource_uuid),
+                )
+                remove_not_required_cst_jobs(connection)
+                if cst_controlled_sync(connection):
+                    cst_note = "not in CST yet: include it in Create Migration Job (SendLIR with the new data)"
+                else:
+                    try:
+                        jobs = create_cst_assignment_create_jobs(connection, after, resource, "ASSIGNMENT_EDIT")
+                        cst_note = "SendLIR sent with the new data" if jobs and all(job.status == "SUCCESS" for job in jobs) else "SendLIR queued with the new data"
+                    except HTTPException as exc:
+                        cst_note = f"SendLIR not sent: {exc.detail}"
+        record_audit(
+            connection, "Assignment Edited", "assignment", assignment_id,
+            json.dumps({field: str(getattr(before, field, "") or "") for field in changes}),
+            json.dumps({"changes": changes, "cst": cst_note, "ripe": ripe_note}),
+        )
+        result = assignment_from_row(connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone())
+    return AssignmentEditResult(
+        assignment=result, changed_fields=sorted(changes), cst=cst_note, ripe=ripe_note,
+        message=f"{before.cidr}: {len(changes)} field(s) updated. CST: {cst_note}. RIPE: {ripe_note}.",
+    )
 
 
 @app.patch("/assignments/{assignment_id}/status", response_model=Assignment)

@@ -105,6 +105,7 @@ import {
   retryCstJob,
   retryFailedCstBatch,
   deleteCstBatch,
+  editAssignment,
   pushPendingCstJobs,
   removeAlreadyAppliedCstJobs,
   reviewCstMigrationJobs,
@@ -187,7 +188,7 @@ type ViewKey =
 type ResourceType = "LIR" | "Allocation" | "Subnet" | "IP Address";
 type ResourceRole = "PUBLIC" | "PRIVATE";
 type AdministrativeStatus = "AVAILABLE" | "RESERVED" | "ASSIGNED" | "RETIRED" | "HISTORICAL";
-type RipeSyncStatus = "PENDING" | "SUBMITTED" | "SYNCHRONIZED" | "SUCCESS" | "FAILED" | "DECOMMISSION_PENDING" | "EXCLUDED" | "NOT_REQUIRED";
+type RipeSyncStatus = "PENDING" | "SUBMITTED" | "SYNCHRONIZED" | "SUCCESS" | "FAILED" | "DECOMMISSION_PENDING" | "UPDATE_PENDING" | "EXCLUDED" | "NOT_REQUIRED";
 type CstSyncStatus = "NOT_CONFIGURED" | "NOT_REQUIRED" | "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "BLOCKED" | "SYNCHRONIZED";
 type ResourceOwner = "Salam LIR" | "Business Customer" | "Residential Customer" | "Internal" | "Infrastructure" | "Datacenter" | "Peering" | "Cloud Services";
 
@@ -1645,6 +1646,17 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                     })
                   });
                 }}
+                onEditAssignment={async (assignmentId, changes) => {
+                  try {
+                    const result = await editAssignment(assignmentId, changes);
+                    setNotice({ title: result.changed_fields.length ? "Assignment Updated" : "No Changes", detail: result.message });
+                    refresh();
+                    return true;
+                  } catch (error) {
+                    setNotice({ title: "Assignment Update Failed", detail: errorMessage(error) });
+                    return false;
+                  }
+                }}
               />
             ) : null}
             {view === "lifecycle" ? (
@@ -2164,7 +2176,7 @@ function ExecutiveDashboard({
   const totalIps = hasRegistryMetricData || !allMetricOwnersSelected ? poolTotalIps : summary?.total_ips ?? stats.totalResources;
   const availableIps = hasRegistryMetricData || !allMetricOwnersSelected ? poolAvailableIps : Math.max(totalIps - assignedIps, 0);
   const utilization = totalIps ? round1((assignedIps / totalIps) * 100) : 0;
-  const ripePending = metricResources.filter((resource) => ["PENDING", "FAILED", "DECOMMISSION_PENDING"].includes(resource.ripeSyncStatus)).length;
+  const ripePending = metricResources.filter((resource) => ["PENDING", "FAILED", "DECOMMISSION_PENDING", "UPDATE_PENDING"].includes(resource.ripeSyncStatus)).length;
   const cstPending = metricResources.filter((resource) => resource.cstSyncStatus === "PENDING").length || (!hasRegistryMetricData && allMetricOwnersSelected ? cstSummary?.pending_jobs ?? 0 : 0);
   const criticalConflicts = stats.integrityIssues;
   const metricScopeLabel = allMetricOwnersSelected ? "All owners" : selectedMetricOwners.length ? selectedMetricOwners.join(", ") : "No owners selected";
@@ -2864,7 +2876,8 @@ function ResourceSummary({
   onAssign,
   onRelease,
   onRetire,
-  onDeleteRetired
+  onDeleteRetired,
+  onEditAssignment
 }: {
   resource: ManagedResource | null;
   resources: ManagedResource[];
@@ -2875,7 +2888,10 @@ function ResourceSummary({
   onRelease: (resource: ManagedResource) => void;
   onRetire: (resource: ManagedResource) => void;
   onDeleteRetired: (resource: ManagedResource) => void;
+  onEditAssignment: (assignmentId: string, changes: Record<string, string>) => Promise<boolean>;
 }) {
+  const [editingId, setEditingId] = useState("");
+  useEffect(() => setEditingId(""), [resource?.id]);
   if (!resource) {
     return <EmptyState title="No Resource Selected" detail="Register or import a subnet to begin using the common Resource Summary page." />;
   }
@@ -2886,6 +2902,12 @@ function ResourceSummary({
     .sort((left, right) => left.startNumber - right.startNumber || left.prefix - right.prefix || resourceTypeLabel(left).localeCompare(resourceTypeLabel(right)));
   const history = auditEvents.filter((event) => event.entity_id === resource.id || event.new_value.includes(resource.cidr) || event.old_value.includes(resource.cidr)).slice(0, 10);
   const actions = resourceActions(resource, children);
+  const assignment = resource.source && "customer_name" in resource.source ? resource.source : null;
+  const editBlockedReason = !assignment
+    ? "Only assigned subnets have assignment data to edit"
+    : assignment.status === "Retiring" || resource.status === "RETIRED"
+      ? "Released or retired assignments cannot be edited"
+      : "";
 
   return (
     <div className="grid gap-5">
@@ -2900,6 +2922,9 @@ function ResourceSummary({
             <div className="flex flex-col items-start gap-2 sm:items-end">
               <Badge variant={badgeForResource(resource)}>{resource.status}</Badge>
               <div className="flex flex-wrap justify-end gap-2">
+                <Button size="sm" variant="outline" disabled={Boolean(editBlockedReason) || editingId !== ""} title={editBlockedReason || "Edit the assignment data; the subnet itself stays as it is"} onClick={() => assignment && setEditingId(assignment.id)}>
+                  Edit Assignment
+                </Button>
                 <Button size="sm" variant="outline" disabled={!actions.canReserve} title={actions.reserveReason} onClick={() => onReserve(resource)}>
                   Reserve
                 </Button>
@@ -2920,6 +2945,16 @@ function ResourceSummary({
           </div>
         </CardHeader>
       </Card>
+      {assignment && editingId === assignment.id ? (
+        <AssignmentEditCard
+          key={assignment.id}
+          assignment={assignment}
+          onCancel={() => setEditingId("")}
+          onSave={async (changes) => {
+            if (await onEditAssignment(assignment.id, changes)) setEditingId("");
+          }}
+        />
+      ) : null}
       <div className="grid gap-4 xl:grid-cols-2">
         <SummaryCard title="Resource Information" rows={[
           ["Resource ID", resource.id],
@@ -3775,6 +3810,111 @@ type AssignmentFieldDefinition = {
   disabled?: boolean;
   options?: Array<{ value: string; label: string }>;
 };
+
+const assignmentRecordEditFields: AssignmentFieldDefinition[] = [
+  { key: "assignment_date", label: "Assignment date", placeholder: "YYYY-MM-DD" },
+  { key: "assignment_name", label: "Assignment name", placeholder: "Assignment name" },
+  { key: "assignment_description", label: "Assignment description", placeholder: "Description" },
+  { key: "requested_by", label: "Requested by", placeholder: "Requested by" },
+  { key: "approved_by", label: "Approved by", placeholder: "Approved by" },
+  { key: "approval_reference", label: "Approval reference", placeholder: "Approval reference" },
+  { key: "notes", label: "Notes", placeholder: "Notes" }
+];
+
+const assignmentOrderEditFields: AssignmentFieldDefinition[] = [
+  { key: "service_id", label: "BSS service ID", placeholder: "Service ID" },
+  { key: "siebel_order_number", label: "Siebel order number", placeholder: "Order number" },
+  { key: "service_order_id", label: "Service order ID", placeholder: "Service order ID" },
+  { key: "customer_id", label: "Customer ID", placeholder: "Customer ID" }
+];
+
+// Every field group that can be edited for this kind of assignment; Siebel-synced fields become editable.
+function assignmentEditGroups(target: string): Array<{ title: string; fields: AssignmentFieldDefinition[] }> {
+  const groups =
+    target === "business_customer"
+      ? [
+          { title: "Customer (BSS)", fields: [{ key: "customer_name", label: "customerName", placeholder: "Customer name" } as AssignmentFieldDefinition, ...businessBssFields] },
+          { title: "Service and order", fields: [...assignmentOrderEditFields, ...assignmentServiceFields] },
+          { title: "Contact and location", fields: assignmentContactFields }
+        ]
+      : target === "individual"
+        ? [
+            { title: "Customer", fields: [{ key: "customer_name", label: "customerName", placeholder: "Customer name" } as AssignmentFieldDefinition, ...individualBssFields] },
+            { title: "Service", fields: assignmentServiceFields },
+            { title: "Contact and location", fields: assignmentContactFields }
+          ]
+        : [
+            { title: "Internal use", fields: internalAssignmentFields },
+            { title: "Service", fields: assignmentServiceFields }
+          ];
+  const seen = new Set<string>();
+  return [...groups, { title: "Assignment record", fields: assignmentRecordEditFields }].map((group) => ({
+    title: group.title,
+    fields: group.fields
+      .filter((field) => !seen.has(String(field.key)) && Boolean(seen.add(String(field.key))))
+      .map((field) => ({ ...field, disabled: false, placeholder: field.disabled ? field.label : field.placeholder }))
+  }));
+}
+
+function AssignmentEditCard({
+  assignment,
+  onSave,
+  onCancel
+}: {
+  assignment: Assignment;
+  onSave: (changes: Record<string, string>) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const original = assignment as unknown as Record<string, unknown>;
+  const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...original }));
+  const [saving, setSaving] = useState(false);
+  const groups = useMemo(() => assignmentEditGroups(assignment.assignment_target_type), [assignment.assignment_target_type]);
+  const changes = Object.fromEntries(
+    groups
+      .flatMap((group) => group.fields.map((field) => String(field.key)))
+      .filter((key) => String(draft[key] ?? "").trim() !== String(original[key] ?? "").trim())
+      .map((key) => [key, String(draft[key] ?? "")])
+  );
+  const changedCount = Object.keys(changes).length;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Edit Assignment · {assignment.cidr}</CardTitle>
+        <CardDescription>
+          The subnet, its assignment type and status stay as they are. On save: if CST holds this record an UpdateLIR is sent (queued in CST Sync Monitor under controlled sync); if CST has not received it yet, it is sent with the new data. If the RIPE object already exists and its name or description changes, it is marked RIPE UPDATE PENDING in the RIPE Sync Worklist.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        {groups.map((group) => (
+          <AssignmentFieldGroup
+            key={group.title}
+            title={group.title}
+            fields={group.fields}
+            form={draft as unknown as AssignmentPayload}
+            onChange={(key, value) => setDraft((current) => ({ ...current, [key]: value }))}
+          />
+        ))}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span className="text-xs text-muted-foreground">{changedCount ? `${changedCount} field(s) changed: ${Object.keys(changes).join(", ")}` : "No changes yet"}</span>
+          <Button variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
+          <Button
+            disabled={!changedCount || saving}
+            onClick={async () => {
+              setSaving(true);
+              try {
+                await onSave(changes);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          >
+            {saving ? "Saving…" : "Save and sync"}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
 
 function AssignmentFieldGroup({
   title,
@@ -9105,6 +9245,9 @@ function ripeStatusLabel(status: RipeSyncStatus) {
   if (status === "DECOMMISSION_PENDING") {
     return "REMOVAL PENDING";
   }
+  if (status === "UPDATE_PENDING") {
+    return "UPDATE PENDING";
+  }
   if (status === "NOT_REQUIRED") {
     return "NOT REQUIRED";
   }
@@ -9121,7 +9264,7 @@ function ripeBadgeVariant(status: RipeSyncStatus) {
   if (status === "FAILED") {
     return "danger" as const;
   }
-  if (status === "PENDING" || status === "SUBMITTED" || status === "DECOMMISSION_PENDING") {
+  if (status === "PENDING" || status === "SUBMITTED" || status === "DECOMMISSION_PENDING" || status === "UPDATE_PENDING") {
     return "warning" as const;
   }
   return "muted" as const;
