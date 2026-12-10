@@ -174,12 +174,12 @@ Mapping: `Order Number` becomes `serviceId`; `Status` "Reserved" is loaded as as
 
 On the Resource Summary page of an assigned subnet, **Edit Assignment** opens the assignment's data for editing: customer and BSS fields (including those normally synced from Siebel), service and order references, contact and location, internal-use fields, and the assignment record (date, approvals, notes). The subnet, its assignment type (business, individual, internal), its status and all sync state cannot be edited; released or retired assignments cannot be edited. API: `PATCH /assignments/{id}` with `{"changes": {field: value}}`; any other field is refused.
 
-On save:
+Save changes only the local record; nothing is sent to CST or RIPE from the edit. Both follow their normal processes:
 
-- **CST holds the record** (a successful SendLIR/UpdateLIR): an UpdateLIR with the new data is created. It is sent at once with auto-execute, or waits in CST Sync Monitor under controlled sync. Older waiting UpdateLIRs for the subnet are replaced, since they carry the old data.
-- **CST has not received it yet**: a waiting SendLIR is replaced. Under controlled sync the subnet is sent from Create Migration Job with the new data; with auto-execute it is sent at once.
-- Data CST would reject is refused before anything is saved. An edit is refused while a CST job for the subnet is running, or while it is part of a pending partial reassignment.
-- **RIPE**: if the RIPE object already exists and what it shows (netname from organization/customer name, descr) changes, the assignment becomes **RIPE UPDATE PENDING** and appears in the RIPE Sync Worklist; its push replaces the object (`PUT /ripe/inetnum/{range}`). An object not yet created simply gets the new data on its first push.
+- **CST holds the record**: it is listed in **Create Migration Job** as an UpdateLIR until CST has received the new data. If a CST job for the subnet is already waiting in CST Sync Monitor, it sends the new data when it is pushed or retried (payloads are rebuilt from the saved record at send time).
+- **CST has not received it yet**: it stays in Create Migration Job as a SendLIR, which carries the new data.
+- An edit is refused while a CST job for the subnet is running.
+- **RIPE**: if the RIPE object already exists and what it shows (netname from organization/customer name, descr) changes, the assignment becomes **RIPE UPDATE PENDING** and is listed in the RIPE Sync Worklist; its push replaces the object (`PUT /ripe/inetnum/{range}`). An object not yet created simply gets the new data on its first push.
 - The change is recorded in the audit log (Assignment Edited) with old and new values and the CST/RIPE outcome.
 
 ### 8.2.3 Deleted Assignments Report

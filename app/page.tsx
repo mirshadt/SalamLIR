@@ -4092,7 +4092,7 @@ function AssignmentEditCard({
       <CardHeader>
         <CardTitle>Edit Assignment · {assignment.cidr}</CardTitle>
         <CardDescription>
-          The subnet, its assignment type and status stay as they are. On save: if CST holds this record an UpdateLIR is sent (queued in CST Sync Monitor under controlled sync); if CST has not received it yet, it is sent with the new data. If the RIPE object already exists and its name or description changes, it is marked RIPE UPDATE PENDING in the RIPE Sync Worklist.
+          The subnet, its assignment type and status stay as they are. Save only changes the local record; nothing is sent from here. CST follows the normal job process: a record CST holds is listed in Create Migration Job as an UpdateLIR (a job already waiting in CST Sync Monitor sends the new data when pushed), and one CST has not received yet goes out as a SendLIR from there. If the RIPE object exists and its name or description changes, it is listed as RIPE UPDATE PENDING in the RIPE Sync Worklist.
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
@@ -4119,7 +4119,7 @@ function AssignmentEditCard({
               }
             }}
           >
-            {saving ? "Saving…" : "Save and sync"}
+            {saving ? "Saving…" : "Save"}
           </Button>
         </div>
       </CardContent>

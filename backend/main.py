@@ -6600,6 +6600,12 @@ RIPE_DISCREPANCY_MIN_GAP_SECONDS = 3600  # a repeat sighting counts as a new obs
 RIPE_DISCREPANCY_MAX_AGE_SECONDS = 24 * 3600  # Apply needs RIPE evidence at most this old
 CST_RIPE_REDUCTION_WORKFLOW = "RIPE_ALLOCATION_REDUCED"
 RIPE_ALLOCATION_DISCREPANCY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS cst_update_requests (
+  resource_uuid TEXT PRIMARY KEY,
+  requested_at TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS ripe_allocation_discrepancies (
   id TEXT PRIMARY KEY,
   pool_cidr TEXT NOT NULL,
@@ -9463,11 +9469,15 @@ def cst_resource_pending_update(
     if row is None or cst_in_flight_job(connection, str(row["transaction_id"])) is not None:
         return None
     recorded = connection.execute(
-        "SELECT payload_json FROM cst_sync_jobs WHERE transaction_id = ? AND operation IN ('SEND', 'UPDATE') AND status = 'SUCCESS' ORDER BY updated_at DESC, created_at DESC LIMIT 1",
+        "SELECT payload_json, updated_at FROM cst_sync_jobs WHERE transaction_id = ? AND operation IN ('SEND', 'UPDATE') AND status = 'SUCCESS' ORDER BY updated_at DESC, created_at DESC LIMIT 1",
         (str(row["transaction_id"]),),
     ).fetchone()
     if recorded is None:
         return None
+    # Edited locally after CST last received the record (Resource Summary edit): an UpdateLIR is due.
+    request = connection.execute("SELECT requested_at FROM cst_update_requests WHERE resource_uuid = ?", (resource.resource_uuid,)).fetchone()
+    if request is not None and str(request["requested_at"]) > str(recorded["updated_at"] or ""):
+        return row
     try:
         sent = json.loads(str(recorded["payload_json"] or "{}"))
     except (TypeError, ValueError):
@@ -12264,8 +12274,8 @@ ASSIGNMENT_EDITABLE_FIELDS = {
 
 @app.patch("/assignments/{assignment_id}", response_model=AssignmentEditResult)
 def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEditResult:
-    """Edit an assignment's data (never its subnet). A record CST holds gets an UpdateLIR; one CST has not
-    received yet is (re)sent with the new data; a RIPE object already created is flagged for a RIPE update."""
+    """Edit an assignment's data (never its subnet). Saved locally only: CST and RIPE follow their normal
+    processes (Create Migration Job / waiting jobs; RIPE Sync Worklist)."""
     unknown = sorted(set(payload.changes) - ASSIGNMENT_EDITABLE_FIELDS)
     if unknown:
         raise HTTPException(status_code=400, detail=f"These fields cannot be edited: {', '.join(unknown)}")
@@ -12300,54 +12310,32 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
             elif ripe_state in {"SUCCESS", "SYNCHRONIZED"}:
                 connection.execute("UPDATE assignments SET ripe_sync_status = ? WHERE id = ?", (RIPE_UPDATE_PENDING, assignment_id))
                 after = after.model_copy(update={"ripe_sync_status": RIPE_UPDATE_PENDING})
-                ripe_note = "RIPE update pending: push it from the RIPE Sync Worklist"
+                ripe_note = "RIPE update pending in the RIPE Sync Worklist"
             else:
                 ripe_note = f"RIPE {ripe_state.lower() or 'pending'}: the next push sends the new data"
         resource = sync_assignment_resource(connection, after)
 
-        # CST
+        # CST: nothing is sent from here. The change follows the normal job process: a waiting job rebuilds
+        # its payload from the saved data when pushed; a record CST holds is listed in Create Migration Job
+        # as an UpdateLIR; one CST has not received yet is sent from there as a SendLIR with the new data.
         cst_note = "not applicable"
         if resource_requires_cst(resource) and not cst_resource_deleted_from_cst(connection, resource):
-            validation_payload = cst_payload_for_resource(resource, "UPDATE", resource.transaction_id or "validation", "")
-            issues = [*cst_resource_integrity_issues(connection, resource), *cst_data_quality_issues(resource, "UPDATE", validation_payload)]
-            if issues:
-                raise HTTPException(status_code=400, detail=f"CST would reject this data: {'; '.join(issues)}")
-            timestamp = now_iso()
-            if cst_resource_reported_to_cst(connection, resource):
-                # Older waiting UpdateLIRs carry the old data: this one replaces them.
-                connection.execute(
-                    "UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid = ? AND operation = 'UPDATE' AND status IN ('PENDING', 'FAILED', 'BLOCKED') AND COALESCE(depends_on_job_id, '') = ''",
-                    (CST_ASSIGNMENT_EDITED_NOTE, timestamp, resource.resource_uuid),
-                )
-                remove_not_required_cst_jobs(connection)
-                jobs = create_cst_sync_jobs(connection, [(resource, "UPDATE")], "ASSIGNMENT_EDIT", queue_only=cst_controlled_sync(connection))
-                job = jobs[0] if jobs else None
-                cst_note = (
-                    "UpdateLIR queued in CST Sync Monitor" if job and cst_job_is_queued(job)
-                    else "UpdateLIR sent" if job and job.status == "SUCCESS"
-                    else f"UpdateLIR {job.status.lower()}: {job.last_error}" if job else "no CST job created"
-                )
+            connection.execute(
+                "INSERT INTO cst_update_requests (resource_uuid, requested_at, reason) VALUES (?, ?, ?) "
+                "ON CONFLICT(resource_uuid) DO UPDATE SET requested_at = excluded.requested_at, reason = excluded.reason",
+                (resource.resource_uuid, now_iso(), "Assignment edited: " + ", ".join(sorted(changes))),
+            )
+            waiting = connection.execute(
+                "SELECT operation FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'FAILED', 'BLOCKED') ORDER BY created_at DESC LIMIT 1",
+                (resource.resource_uuid,),
+            ).fetchone()
+            if waiting is not None:
+                label = {"SEND": "SendLIR", "UPDATE": "UpdateLIR", "DELETE": "DeleteLIR"}.get(str(waiting["operation"]), str(waiting["operation"]))
+                cst_note = f"the waiting {label} in CST Sync Monitor sends the new data when it is pushed or retried"
+            elif cst_resource_reported_to_cst(connection, resource):
+                cst_note = "UpdateLIR listed in Create Migration Job"
             else:
-                # CST has not received it: a waiting SendLIR carries the old data, so it is replaced.
-                chained = connection.execute(
-                    "SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'FAILED', 'BLOCKED') AND COALESCE(depends_on_job_id, '') != '' LIMIT 1",
-                    (resource.resource_uuid,),
-                ).fetchone()
-                if chained:
-                    raise HTTPException(status_code=409, detail=f"{before.cidr} is part of a pending CST partial reassignment; finish or delete that batch first")
-                connection.execute(
-                    "UPDATE cst_sync_jobs SET status = 'NOT_REQUIRED', last_error = ?, updated_at = ? WHERE resource_uuid = ? AND operation = 'SEND' AND status IN ('PENDING', 'FAILED', 'BLOCKED')",
-                    (CST_ASSIGNMENT_EDITED_NOTE, timestamp, resource.resource_uuid),
-                )
-                remove_not_required_cst_jobs(connection)
-                if cst_controlled_sync(connection):
-                    cst_note = "not in CST yet: include it in Create Migration Job (SendLIR with the new data)"
-                else:
-                    try:
-                        jobs = create_cst_assignment_create_jobs(connection, after, resource, "ASSIGNMENT_EDIT")
-                        cst_note = "SendLIR sent with the new data" if jobs and all(job.status == "SUCCESS" for job in jobs) else "SendLIR queued with the new data"
-                    except HTTPException as exc:
-                        cst_note = f"SendLIR not sent: {exc.detail}"
+                cst_note = "not in CST yet: the SendLIR from Create Migration Job carries the new data"
         record_audit(
             connection, "Assignment Edited", "assignment", assignment_id,
             json.dumps({field: str(getattr(before, field, "") or "") for field in changes}),
