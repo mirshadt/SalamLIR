@@ -12329,9 +12329,12 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
                 "SELECT operation FROM cst_sync_jobs WHERE resource_uuid = ? AND status IN ('PENDING', 'FAILED', 'BLOCKED') ORDER BY created_at DESC LIMIT 1",
                 (resource.resource_uuid,),
             ).fetchone()
-            if waiting is not None:
-                label = {"SEND": "SendLIR", "UPDATE": "UpdateLIR", "DELETE": "DeleteLIR"}.get(str(waiting["operation"]), str(waiting["operation"]))
+            label = {"SEND": "SendLIR", "UPDATE": "UpdateLIR", "DELETE": "DeleteLIR"}.get(str(waiting["operation"]), str(waiting["operation"])) if waiting else ""
+            if waiting is not None and str(waiting["operation"]) in {"SEND", "UPDATE"}:
                 cst_note = f"the waiting {label} in CST Sync Monitor sends the new data when it is pushed or retried"
+            elif waiting is not None:
+                # A DeleteLIR (e.g. a partial reassignment step) carries no customer data.
+                cst_note = f"a {label} is waiting in CST Sync Monitor; once it has finished, the change is listed in Create Migration Job if CST still holds the record"
             elif cst_resource_reported_to_cst(connection, resource):
                 cst_note = "UpdateLIR listed in Create Migration Job"
             else:

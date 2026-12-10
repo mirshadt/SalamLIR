@@ -103,6 +103,15 @@ class AssignmentEditTest(unittest.TestCase):
         self.assertIn("Edited Contact", str(self.calls[0][2]), "payload rebuilt from the saved data")
         self.assertEqual(self.update_candidates(), [])
 
+    def test_waiting_delete_is_not_said_to_send_new_data(self):
+        self.send_to_cst()
+        self.controlled_sync()
+        with app.connect() as connection:
+            app.create_cst_sync_jobs(connection, [(self.resource(), "DELETE")], "TEST_DELETE", queue_only=True)
+        result = self.edit(full_name="Edited Contact")
+        self.assertIn("DeleteLIR is waiting", result.cst)
+        self.assertNotIn("sends the new data", result.cst)
+
     def test_unsent_record_is_left_to_create_migration_job(self):
         result = self.edit(full_name="Fresh Contact")
         self.assertEqual(self.calls, [])
