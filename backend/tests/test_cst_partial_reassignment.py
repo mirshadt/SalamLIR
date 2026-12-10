@@ -432,7 +432,8 @@ class CstPartialReassignmentTest(unittest.TestCase):
         assign = self.last_payload(tx, "UPDATE")["data"][0]
         self.assertEqual((assign["transactionId"], assign["assignmentStatusId"], assign["organizationName"]), (tx, 3, "New Customer"))
         self.assertFalse(prohibited & set(assign))
-        self.assertTrue({"organizationId", "customerTypeId", "regionId", "cityId", "contact", "assignmentDate", "updateDate", "serviceDescription"} <= set(assign))
+        self.assertTrue({"organizationId", "customerTypeId", "regionId", "cityId", "contact", "assignmentDate", "updateDate"} <= set(assign))
+        self.assertFalse({"serviceDescription", "accessTechnologyId"} & set(assign), "Internal-only / Individual-only fields")
 
     def migration_job_or_none(self):
         with app.connect() as connection:
@@ -1031,7 +1032,9 @@ class CstPartialReassignmentTest(unittest.TestCase):
         self.assertEqual(app.cst_clean_description("مكتب - الرياض #2"), "مكتب الرياض 2")
         self.assertEqual(record["organizationName"], "Lowe s Trading")
         self.assertEqual(record["contact"]["fullName"], "Ali Admin")
-        self.assertEqual(record["serviceDescription"], "BDI")
+        self.assertNotIn("serviceDescription", record, "serviceDescription is sent for Internal only")
+        internal = app.cst_payload_for_resource(dirty.model_copy(update={"assignment_status_id": 2}), "SEND", "tx", "c")["data"][0]
+        self.assertEqual(internal["serviceDescription"], "BDI")
         self.assertEqual(app.cst_clean_text("شركة الاتصالات - الرياض"), "شركة الاتصالات - الرياض")
         sent_before = {"data": [{"assignmentStatusId": 3, "organizationName": "Lowe's \"Trading\""}]}
         self.assertEqual(app.cst_sync_fingerprint(sent_before), app.cst_sync_fingerprint({"data": [record]}), "no UpdateLIR just for cleaning")

@@ -425,6 +425,19 @@ Common CST operations:
 | `DELETE` | Remove or retire from CST flow |
 | `GET` | Reconciliation/read workflow |
 
+#### 11.3.1 Fields Sent per Assignment Status
+
+SendLIR and UpdateLIR carry only the attributes of the record's CST assignment status. The status alone decides; a released block that was a business assignment sends no customer data.
+
+| Status | Sent besides the key fields |
+| --- | --- |
+| 1 Unassigned | nothing (SendLIR: transactionId, ipSubnet, asn, ipVersionId, assignmentStatusId; UpdateLIR: transactionId, assignmentStatusId) |
+| 2 Internal | serviceDescription |
+| 3 Business | organizationName, organizationId, customerTypeId, regionId, cityId, contact (fullName, mobileNumber, idNumber, email), assignmentDate, updateDate, description |
+| 4 Individual | regionId, cityId, accessTechnologyId, contact, assignmentDate, updateDate, description |
+
+serviceDescription is sent for Internal only and accessTechnologyId for Individual only. An organization CST received earlier for a record that is now Unassigned does not count as a difference needing an UpdateLIR.
+
 ### 11.4 BSS Delta to CST
 
 When BSS delta sync changes a public business assignment:
