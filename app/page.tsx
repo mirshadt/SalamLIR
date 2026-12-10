@@ -498,6 +498,11 @@ const accessTechnologyOptions = [
   { value: "4", label: "FWA" }
 ];
 const accessTechnologyLabels = Object.fromEntries(accessTechnologyOptions.map((option) => [option.value, option.label]));
+// CST regions (same IDs as the backend CST_REGION_ROWS); regionId is mandatory for Individual in CST.
+const cstRegionOptions = [
+  [1, "Riyadh"], [2, "Qassim"], [3, "Makkah"], [4, "Al Madinah"], [5, "Eastern Region"], [6, "Al-Jouf"], [7, "Tabuk"], [8, "The Northern Border"],
+  [9, "Hail"], [10, "Asir"], [11, "Najran"], [12, "Baha"], [13, "Jazan"], [14, "Central"], [15, "Western"], [16, "Eastern"]
+].map(([id, name]) => ({ value: String(id), label: `${id} ${name}` }));
 const pendingBssBusinessDefaults: Partial<AssignmentPayload> = {
   service_id: "BSS-PENDING-SERVICE",
   service_instance_id: "BSS-PENDING-SERVICE",
@@ -545,9 +550,10 @@ const businessBssFields: AssignmentFieldDefinition[] = [
   { key: "email", label: "email", placeholder: "Auto sync from BSS after assignment", disabled: true }
 ];
 
+// CST Individual records carry accessTechnologyId and regionId only (no serviceDescription).
 const individualBssFields: AssignmentFieldDefinition[] = [
-  { key: "access_technology_id", label: "accessTechnology", placeholder: "Select access technology", options: accessTechnologyOptions },
-  { key: "service_description", label: "serviceDescription", placeholder: "Auto-populated based on Assigned to" }
+  { key: "access_technology_id", label: "accessTechnology", placeholder: "Select access technology", required: true, options: accessTechnologyOptions },
+  { key: "region_id", label: "regionId", placeholder: "Select CST region", required: true, options: cstRegionOptions }
 ];
 
 const internalAssignmentFields: AssignmentFieldDefinition[] = [
@@ -3627,7 +3633,7 @@ function AssignmentManagement(props: {
             {assignmentDetailsPanel}
           </div>
           {workflow === "assign" ? (
-            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} blockedReason={siebelChoicePending(props.siebelMatches, props.form) ? "Choose a Siebel row first: several rows match this service ID." : ""} />
+            <AssignmentReviewCard summary={assignmentSummary} form={props.form} onAssign={props.onAssign} blockedReason={siebelChoicePending(props.siebelMatches, props.form) ? "Choose a Siebel row first: several rows match this service ID." : individualCstGap(props.form)} />
           ) : (
             <PartialReassignmentReviewCard
               summary={partialSummary}
@@ -7212,6 +7218,16 @@ function siebelChoicePending(matches: SiebelLookupMatch[], form: AssignmentPaylo
   );
 }
 
+// CST needs accessTechnologyId and regionId for an Individual record: choose them before creating it.
+function individualCstGap(form: AssignmentPayload) {
+  if (form.assignment_target_type !== "individual") return "";
+  const missing = [
+    accessTechnologyOptions.some((option) => option.value === String(form.access_technology_id)) ? "" : "accessTechnology",
+    cstRegionOptions.some((option) => option.value === String(form.region_id)) ? "" : "regionId",
+  ].filter(Boolean);
+  return missing.length ? `Select ${missing.join(" and ")} for this Individual assignment (required by CST).` : "";
+}
+
 function siebelMatchLabel(match: SiebelLookupMatch) {
   const fields = match.assignment;
   return [
@@ -7371,12 +7387,23 @@ function assignmentDefaultsForOwner(owner: string, form: AssignmentPayload): Par
   };
 }
 
-function assignmentDefaultsForTarget(target: AssignmentPayload["assignment_target_type"], form: AssignmentPayload): Partial<AssignmentPayload> {
+function assignmentDefaultsForTarget(target: AssignmentPayload["assignment_target_type"], currentForm: AssignmentPayload): Partial<AssignmentPayload> {
   const businessLike = target === "business_customer";
   const individual = target === "individual";
   const internal = target === "internal";
   const businessDefaults = businessLike ? pendingBssBusinessDefaults : {};
+  // Leaving Business: the pending-BSS placeholders (customer, region, service description...) do not belong
+  // to an Individual or Internal assignment, so they are cleared rather than carried over.
+  const clearedPending: Partial<AssignmentPayload> = businessLike
+    ? {}
+    : (Object.fromEntries(
+        Object.entries(pendingBssBusinessDefaults)
+          .filter(([key, value]) => key !== "subnet_type" && (currentForm as Record<string, unknown>)[key] === value)
+          .map(([key]) => [key, ""])
+      ) as Partial<AssignmentPayload>);
+  const form = { ...currentForm, ...clearedPending } as AssignmentPayload;
   return {
+    ...clearedPending,
     ...businessDefaults,
     assignment_target_type: target,
     assignment_status_id: assignmentStatusByTarget[target],
