@@ -1285,6 +1285,20 @@ export async function retryCstJob(jobId: string) {
 
 export type CstBatchDeleteResult = { batch_id: string; removed_jobs: number; kept_success_jobs: number; batch_removed: boolean; message: string };
 
+export type AssignmentEditResult = {
+  assignment: Assignment;
+  changed_fields: string[];
+  cst: string;
+  ripe: string;
+  message: string;
+};
+
+// Edit an assignment's data (never its subnet); CST and RIPE updates follow from the backend.
+export async function editAssignment(assignmentId: string, changes: Record<string, string>) {
+  const { data } = await api.patch<AssignmentEditResult>(`/assignments/${assignmentId}`, { changes });
+  return data;
+}
+
 export async function deleteCstBatch(batchId: string) {
   const { data } = await api.delete<CstBatchDeleteResult>(`/cst/batches/${batchId}`);
   return data;

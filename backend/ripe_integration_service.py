@@ -279,6 +279,31 @@ def post_assignment(config: RipeApiConfig, assignment: dict[str, Any]) -> RipeAp
         return RipeApiResult(False, 0, f"RIPE push failed: {exc}", "", request_object)
 
 
+def update_assignment(config: RipeApiConfig, assignment: dict[str, Any]) -> RipeApiResult:
+    """Replace the existing inetnum object (RIPE REST: PUT /ripe/inetnum/{key}) after its assignment was edited."""
+    request_object = assignment_object(assignment, config.default_maintainer or "ITC-NOC-MNT")
+    if not config.username or not config.password:
+        return RipeApiResult(False, 0, "RIPE username/password is not configured", "", request_object)
+    inetnum = f"{assignment.get('start')} - {assignment.get('end')}"
+    request = Request(
+        f"{_base_url(config)}/ripe/inetnum/{quote(inetnum, safe='')}",
+        data=json.dumps(request_object).encode("utf-8"),
+        method="PUT",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    _add_auth(request, config)
+    try:
+        with urlopen(request, timeout=_timeout(config)) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            status_code = int(response.status)
+            return RipeApiResult(200 <= status_code < 300, status_code, "RIPE assignment object updated", body, request_object)
+    except HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return RipeApiResult(False, int(exc.code), f"RIPE update failed with HTTP {exc.code}", body, request_object)
+    except (URLError, TimeoutError, ValueError) as exc:
+        return RipeApiResult(False, 0, f"RIPE update failed: {exc}", "", request_object)
+
+
 def delete_assignment(config: RipeApiConfig, start_ip: str, end_ip: str) -> RipeApiResult:
     inetnum = f"{start_ip} - {end_ip}"
     delete_url = f"{_base_url(config)}/ripe/inetnum/{quote(inetnum, safe='')}"
