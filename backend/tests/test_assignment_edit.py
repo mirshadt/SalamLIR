@@ -70,50 +70,55 @@ class AssignmentEditTest(unittest.TestCase):
                 self.edit(**{field: "x"})
             self.assertEqual(caught.exception.status_code, 400)
 
-    def test_edit_of_record_in_cst_sends_update_with_new_data(self):
+    def update_candidates(self):
+        with app.connect() as connection:
+            return [resource.cidr for resource in app.cst_update_candidates(connection)]
+
+    def test_edit_saves_only_and_lists_update_in_migration_job(self):
         self.send_to_cst()
+        self.assertEqual(self.update_candidates(), [])
         result = self.edit(customer_name="Alpha Renamed", full_name="New Contact")
         self.assertEqual(result.changed_fields, ["customer_name", "full_name"])
-        self.assertEqual([(op, cidr) for op, cidr, _payload in self.calls], [("UPDATE", CIDR)])
-        self.assertIn("New Contact", str(self.calls[0][2]))
-        self.assertIn("UpdateLIR sent", result.cst)
         self.assertEqual(result.assignment.full_name, "New Contact")
+        self.assertEqual(self.calls, [], "nothing is sent from the edit")
+        self.assertEqual(self.waiting_jobs("UPDATE"), [], "no job is created from the edit")
+        self.assertIn("Create Migration Job", result.cst)
+        self.assertEqual(self.update_candidates(), [CIDR], "listed as an UpdateLIR in Create Migration Job")
+        with app.connect() as connection:  # the migration job sends it
+            app.create_cst_sync_jobs(connection, [(self.resource(), "UPDATE")], "MANUAL_LIR_MIGRATION")
+        self.assertIn("New Contact", str(self.calls[0][2]))
+        self.assertEqual(self.update_candidates(), [], "done once CST received the new data")
 
-    def test_controlled_sync_replaces_older_waiting_update(self):
+    def test_waiting_job_sends_new_data_when_pushed(self):
         self.send_to_cst()
-        self.controlled_sync()
-        self.edit(full_name="First Edit")
-        self.edit(full_name="Second Edit")
-        waiting = self.waiting_jobs("UPDATE")
-        self.assertEqual(len(waiting), 1, "the older UpdateLIR carried old data and is replaced")
-        self.assertIn("Second Edit", waiting[0]["payload_json"])
-        self.assertEqual(self.calls, [])
-
-    def test_unsent_record_waiting_send_is_replaced(self):
         self.controlled_sync()
         with app.connect() as connection:
-            app.create_cst_sync_jobs(connection, [(self.resource(), "SEND")], "TEST_SEND", queue_only=True)
-        result = self.edit(full_name="Fresh Contact")
-        self.assertEqual(self.waiting_jobs("SEND"), [], "the waiting SendLIR carried old data")
-        self.assertIn("Create Migration Job", result.cst)
-        self.assertEqual(self.calls, [])
+            app.create_cst_sync_jobs(connection, [(self.resource(), "UPDATE")], "MANUAL_LIR_MIGRATION", queue_only=True)
+        result = self.edit(full_name="Edited Contact")
+        self.assertIn("waiting UpdateLIR", result.cst)
+        self.assertEqual(len(self.waiting_jobs("UPDATE")), 1, "the waiting job is kept")
+        with app.connect() as connection:
+            connection.execute("UPDATE cst_config SET auto_execute = 1")
+            app.retry_cst_jobs(connection, self.waiting_jobs("UPDATE"))
+        self.assertIn("Edited Contact", str(self.calls[0][2]), "payload rebuilt from the saved data")
+        self.assertEqual(self.update_candidates(), [])
 
-    def test_unsent_record_is_sent_with_new_data_under_auto_execute(self):
-        result = self.edit(full_name="Fresh Contact")
-        self.assertEqual([op for op, _cidr, _payload in self.calls], ["SEND"])
-        self.assertIn("Fresh Contact", str(self.calls[0][2]))
-        self.assertIn("SendLIR sent", result.cst)
-
-    def test_data_cst_would_reject_is_refused_and_not_saved(self):
+    def test_waiting_delete_is_not_said_to_send_new_data(self):
         self.send_to_cst()
-        self.addCleanup(setattr, app, "cst_data_quality_issues", app.cst_data_quality_issues)
-        app.cst_data_quality_issues = lambda resource, operation, payload: ["contact.fullName is required for Business assignment"]
-        with self.assertRaises(app.HTTPException) as caught:
-            self.edit(full_name="Kept Out")
-        self.assertEqual(caught.exception.status_code, 400)
-        self.assertIn("CST would reject", caught.exception.detail)
-        self.assertEqual(app.find_assignment(self.assignment_id).full_name, "Test Contact", "nothing saved")
+        self.controlled_sync()
+        with app.connect() as connection:
+            app.create_cst_sync_jobs(connection, [(self.resource(), "DELETE")], "TEST_DELETE", queue_only=True)
+        result = self.edit(full_name="Edited Contact")
+        self.assertIn("DeleteLIR is waiting", result.cst)
+        self.assertNotIn("sends the new data", result.cst)
+
+    def test_unsent_record_is_left_to_create_migration_job(self):
+        result = self.edit(full_name="Fresh Contact")
         self.assertEqual(self.calls, [])
+        self.assertIn("not in CST yet", result.cst)
+        with app.connect() as connection:
+            unsent = [resource.cidr for resource in app.cst_unsent_local_resources(connection)]
+        self.assertIn(CIDR, unsent)
 
     def test_bad_assignment_date_is_refused(self):
         with self.assertRaises(app.HTTPException) as caught:
