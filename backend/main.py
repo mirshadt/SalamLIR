@@ -3081,68 +3081,57 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
     if operation == "SEND":
         today_text = datetime.now(timezone.utc).date().isoformat()
         assignment_status_id = cst_int_value(resource.assignment_status_id, 1) or 1
-        business_like = assignment_status_id == 3 or str(resource.ownership_type or "").upper() == "BUSINESS"
-        individual_like = assignment_status_id == 4 or str(resource.ownership_type or "").upper() == "INDIVIDUAL"
-        internal_like = assignment_status_id == 2 or str(resource.ownership_type or "").upper() == "INTERNAL"
+        # Attributes follow the CST assignment status only (a released block keeps its old owner type):
+        #   1 Unassigned: the record key fields only
+        #   2 Internal:   + serviceDescription (the only status that carries it)
+        #   3 Business:   + organization, customerTypeId, region/city, contact, dates
+        #   4 Individual: + accessTechnologyId only (the only status that carries it)
         record = {
             "transactionId": transaction_id,
             "ipSubnet": resource.cidr,
             "asn": resource.asn or DEFAULT_ASN,
             "ipVersionId": cst_int_value(resource.ip_version, 1),
             "assignmentStatusId": assignment_status_id,
-            "serviceDescription": cst_payload_service_description(resource, assignment_status_id),
         }
-        if internal_like:
-            return {
-                "serviceProviderId": cst_int_value(service_provider_id, cst_int_value(DEFAULT_SERVICE_PROVIDER_ID, 1)),
-                "data": [record],
-            }
-        organization_name = cst_clean_text(resource.organization_name or resource.customer_name or "") or (CST_FALLBACK_ORGANIZATION_NAME if business_like else "")
-        optional_text_fields = {
-            "organizationName": organization_name,
-            "organizationId": resource.organization_id,
-            "description": cst_clean_description(resource.description),
-        }
-        for key, value in optional_text_fields.items():
-            if str(value or "").strip():
-                record[key] = str(value).strip()
-        customer_type_id = cst_int_value(resource.customer_type_id)
-        if business_like:
+        envelope = lambda: {"serviceProviderId": cst_int_value(service_provider_id, cst_int_value(DEFAULT_SERVICE_PROVIDER_ID, 1)), "data": [record]}
+        if assignment_status_id == 2:
+            record["serviceDescription"] = cst_payload_service_description(resource, assignment_status_id)
+            return envelope()
+        if assignment_status_id not in (3, 4):
+            return envelope()
+        business = assignment_status_id == 3
+        if business:
+            organization_name = cst_clean_text(resource.organization_name or resource.customer_name or "") or CST_FALLBACK_ORGANIZATION_NAME
+            record["organizationName"] = organization_name
+            if str(resource.organization_id or "").strip():
+                record["organizationId"] = str(resource.organization_id).strip()
+            customer_type_id = cst_int_value(resource.customer_type_id)
             record["customerTypeId"] = customer_type_id if customer_type_id in {1, 2} else CST_FALLBACK_CUSTOMER_TYPE_ID
-        elif customer_type_id is not None:
-            record["customerTypeId"] = customer_type_id
-        access_technology_id = cst_int_value(resource.access_technology_id)
-        if individual_like:
+        if not business:
+            access_technology_id = cst_int_value(resource.access_technology_id)
             record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
-        elif not business_like and access_technology_id is not None:
-            record["accessTechnologyId"] = access_technology_id
+            return envelope()
         region_id = cst_payload_region_id(resource)
         if region_id is not None:
             record["regionId"] = region_id
+        description = cst_clean_description(resource.description)
+        if str(description or "").strip():
+            record["description"] = str(description).strip()
         city_id = cst_payload_city_id(resource)
         if city_id is not None:
             record["cityId"] = city_id
-        mobile_number = cst_payload_mobile_number(resource)
-        id_number = normalize_cst_id_number(resource.id_number) or (CST_FALLBACK_ID_NUMBER if business_like or individual_like else str(resource.id_number or "").strip())
-        email = cst_payload_email(resource.email, require_default=assignment_status_id in {2, 3, 4})
         contact = {
-            "fullName": cst_payload_full_name(resource, require_default=business_like),
-            "mobileNumber": mobile_number,
-            "idNumber": id_number,
-            "email": email,
+            "fullName": cst_payload_full_name(resource, require_default=business),
+            "mobileNumber": cst_payload_mobile_number(resource),
+            "idNumber": normalize_cst_id_number(resource.id_number) or CST_FALLBACK_ID_NUMBER,
+            "email": cst_payload_email(resource.email, require_default=True),
         }
         contact = {key: value for key, value in contact.items() if value}
         if contact:
             record["contact"] = contact
-        include_customer_dates = business_like or individual_like or bool(organization_name or contact)
-        if resource.assignment_date or include_customer_dates:
-            record["assignmentDate"] = cst_date_value(resource.assignment_date, today_text)
-        if resource.update_date or include_customer_dates:
-            record["updateDate"] = cst_date_value(resource.update_date, today_text)
-        return {
-            "serviceProviderId": cst_int_value(service_provider_id, cst_int_value(DEFAULT_SERVICE_PROVIDER_ID, 1)),
-            "data": [record],
-        }
+        record["assignmentDate"] = cst_date_value(resource.assignment_date, today_text)
+        record["updateDate"] = cst_date_value(resource.update_date, today_text)
+        return envelope()
     if operation == "UPDATE":
         today_text = datetime.now(timezone.utc).date().isoformat()
         status_id = cst_int_value(resource.assignment_status_id, 1) or 1
@@ -3174,30 +3163,13 @@ def cst_payload_for_resource(resource: ResourceRecord, operation: str, transacti
             record["updateDate"] = cst_date_value(resource.update_date, today_text)
         elif status_id == 2:
             record["serviceDescription"] = cst_payload_service_description(resource, status_id)
-            if str(resource.description or "").strip():
-                record["description"] = str(resource.description).strip()
         elif status_id == 4:
-            region_id = cst_payload_region_id(resource)
-            if region_id is not None:
-                record["regionId"] = region_id
-            city_id = cst_payload_city_id(resource)
-            if city_id is not None:
-                record["cityId"] = city_id
+            # Individual: access technology only.
             access_technology_id = cst_int_value(resource.access_technology_id)
             record["accessTechnologyId"] = access_technology_id if access_technology_id in CST_ACCESS_TECHNOLOGY_BY_ID else CST_FALLBACK_ACCESS_TECHNOLOGY_ID
-            contact = {
-                "fullName": cst_payload_full_name(resource, require_default=False),
-                "mobileNumber": cst_payload_mobile_number(resource),
-                "idNumber": normalize_cst_id_number(resource.id_number) or CST_FALLBACK_ID_NUMBER,
-                "email": cst_payload_email(resource.email),
-            }
-            contact = {key: value for key, value in contact.items() if value}
-            if contact:
-                record["contact"] = contact
-        if status_id != 2:
-            record["serviceDescription"] = cst_payload_service_description(resource, status_id)
-        if str(resource.description or "").strip():
-            record["description"] = str(resource.description).strip()
+        description = cst_clean_description(resource.description)
+        if str(description or "").strip() and status_id not in (1, 4):
+            record["description"] = str(description).strip()
         # CST UpdateLIR (3.2): send every permitted attribute of the record (as SendLIR would) so a
         # reassignment replaces all customer details and an unassign (status 1) carries no customer data.
         # Fields CST forbids changing are never sent: Transaction ID is only the key, Service Provider ID
@@ -3350,10 +3322,7 @@ def cst_data_quality_issues(resource: ResourceRecord, operation: str, payload: d
         if not str(record.get("serviceDescription") or resource.service_description or "").strip():
             issues.append("serviceDescription is required for Internal assignment")
     elif assignment_status_id == 4:
-        region_id = record.get("regionId")
         access_technology_id = record.get("accessTechnologyId")
-        if region_id not in {item_id for item_id, _name in CST_REGION_ROWS}:
-            issues.append("regionId is required and must map to a CST region for Individual assignment")
         if access_technology_id not in CST_ACCESS_TECHNOLOGY_BY_ID:
             issues.append("accessTechnologyId is required for Individual assignment")
     elif ownership_type == "BUSINESS":
@@ -3362,10 +3331,7 @@ def cst_data_quality_issues(resource: ResourceRecord, operation: str, payload: d
         if not str(record.get("serviceDescription") or resource.service_description or "").strip():
             issues.append("serviceDescription is required for Internal assignment")
     elif ownership_type == "INDIVIDUAL":
-        region_id = record.get("regionId")
         access_technology_id = record.get("accessTechnologyId")
-        if region_id not in {item_id for item_id, _name in CST_REGION_ROWS}:
-            issues.append("regionId is required and must map to a CST region for Individual assignment")
         if access_technology_id not in CST_ACCESS_TECHNOLOGY_BY_ID:
             issues.append("accessTechnologyId is required for Individual assignment")
     return issues
@@ -9466,6 +9432,9 @@ def cst_sync_fingerprint(payload: object) -> tuple[str, ...]:
         value = cst_status_from_payload_value(payload, key)
         # Cleaned like the payload text, so a name CST received before cleaning existed compares equal.
         values.append(cst_clean_text(value).casefold())
+    if values and values[0] == "1":
+        # Unassigned records carry no customer data: an organization CST received earlier is not a difference.
+        values = [values[0]] + [""] * (len(values) - 1)
     return tuple(values)
 
 
