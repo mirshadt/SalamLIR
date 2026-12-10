@@ -1762,7 +1762,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                 onPoolDraft={setPoolAssignmentDraft}
                 onAssign={() => siebelChoicePending(siebelMatches, assignmentForm) ? setNotice({ title: "Choose Siebel Row", detail: "Several Siebel rows match this service ID. Choose one before creating the assignment." }) : setConfirm({
                   title: "Create assignment",
-                  detail: `Assign ${assignmentPreviewCidr(assignmentForm, poolAssignmentDraft, resources)} to ${assignmentForm.customer_name || assignmentForm.internal_application_name}?`,
+                  detail: `Assign ${assignmentPreviewCidr(assignmentForm, poolAssignmentDraft, resources)} to ${assignmentConfirmTarget(assignmentForm)}?`,
                   action: () => { void submitAssignment(); }
                 })}
                 onRelease={(assignment) => setConfirm({
@@ -7376,6 +7376,15 @@ function assignmentOwnerLabel(form: AssignmentPayload) {
     assignmentTargetLabels[form.assignment_target_type] ||
     ""
   );
+}
+
+// Who the confirmation names. An Individual assignment has no customer name: it is named by its
+// access technology (e.g. "Assign 213.166.128.0/19 to Mobile?").
+function assignmentConfirmTarget(form: AssignmentPayload) {
+  if (form.assignment_target_type === "individual") {
+    return accessTechnologyLabels[String(form.access_technology_id)] || "an access technology (not selected)";
+  }
+  return assignmentOwnerLabel(form) || "the selected owner";
 }
 
 function assignmentDefaultsForOwner(owner: string, form: AssignmentPayload): Partial<AssignmentPayload> {
