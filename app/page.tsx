@@ -70,6 +70,7 @@ import {
   applyRipeAllocationDiscrepancy,
   type RipeAllocationDiscrepancy,
   resubmitFailedBulkRows,
+  stopBulkBatch,
   getConflicts,
   acceptConflictAssignment,
   rejectConflictAssignment,
@@ -1997,6 +1998,14 @@ ${errorMessage(error)}`
                   }
                   const data = await resubmitFailedBulkRows(batch.id);
                   setNotice({ title: "Failed rows resubmitted", detail: `${data.id} is processing ${data.total_rows} row(s) from ${batch.id}. Track status in Bulk Transaction History.` });
+                  void bulkBatchesQuery.refetch();
+                })}
+                onStopBatch={(batch) => run(async () => {
+                  if (!window.confirm(`Stop ${batch.id}?\n\nThe row being processed finishes; no further rows run. Rows already done stay done. The rows not processed can be run later with Resubmit Failed.`)) {
+                    return;
+                  }
+                  const data = await stopBulkBatch(batch.id);
+                  setNotice({ title: "Bulk batch stopped", detail: `${data.id} is ${data.status}. Rows already processed are kept; refresh to see the rows not processed (Resubmit Failed).` });
                   void bulkBatchesQuery.refetch();
                 })}
                 onPoolCsv={setBulkPoolCsv}
@@ -4638,6 +4647,7 @@ function BulkOperations(props: {
   onReleaseFileName: (value: string) => void;
   onReleaseAssignments: (dryRun: boolean) => void;
   onResubmitFailed: (batch: BulkBatch) => void;
+  onStopBatch: (batch: BulkBatch) => void;
   updateCsv: string;
   updateFileName: string;
   onUpdateCsv: (value: string) => void;
@@ -4900,6 +4910,11 @@ function BulkOperations(props: {
                     <TableCell>
                       <div className="flex flex-wrap gap-2">
                         <Button size="sm" variant="outline" onClick={() => showBulkBatchDetails(batch)}>Details</Button>
+                        {batch.status === "RUNNING" ? (
+                          <Button size="sm" variant="destructive" onClick={() => props.onStopBatch(batch)} title="Stop after the row in progress; the rest can be resubmitted">
+                            Stop
+                          </Button>
+                        ) : null}
                         {(batch.resubmittable_rows ?? 0) > 0 ? (
                           <Button size="sm" variant="secondary" onClick={() => props.onResubmitFailed(batch)} title="Run the failed rows again from the stored file">
                             <RefreshCcw className="h-4 w-4" />
@@ -5018,6 +5033,9 @@ function badgeForBulkStatus(status: string) {
   }
   if (status === "FAILED" || status === "COMPLETED_WITH_ERRORS") {
     return "danger" as const;
+  }
+  if (status === "STOPPED") {
+    return "warning" as const;
   }
   return "default" as const;
 }
