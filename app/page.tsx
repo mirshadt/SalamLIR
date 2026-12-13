@@ -7386,10 +7386,17 @@ function individualCstGap(form: AssignmentPayload) {
   return missing.length ? `Select ${missing.join(" and ")} for this Individual assignment (required by CST).` : "";
 }
 
+// Siebel's product name (PRODUCT_NAME column), else the product fields mapped from it.
+function siebelMatchProduct(match: SiebelLookupMatch) {
+  const raw = Object.fromEntries(Object.entries(match.raw ?? {}).map(([key, value]) => [key.toUpperCase(), String(value ?? "").trim()]));
+  return raw.PRODUCT_NAME || raw.PROD_NAME || match.assignment.product_specification_name || match.assignment.service_instance_name || "";
+}
+
 function siebelMatchLabel(match: SiebelLookupMatch) {
   const fields = match.assignment;
   return [
     match.service_id || fields.service_id,
+    siebelMatchProduct(match),
     fields.customer_name || fields.organization_name,
     match.order_number ? `Order ${match.order_number}` : "",
     fields.full_name,
