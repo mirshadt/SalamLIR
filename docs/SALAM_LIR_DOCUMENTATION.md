@@ -186,6 +186,10 @@ Save changes only the local record; nothing is sent to CST or RIPE from the edit
 - **RIPE**: if the RIPE object already exists and what it shows (netname from organization/customer name, descr) changes, the assignment becomes **RIPE UPDATE PENDING** and is listed in the RIPE Sync Worklist; its push replaces the object (`PUT /ripe/inetnum/{range}`). An object not yet created simply gets the new data on its first push.
 - The change is recorded in the audit log (Assignment Edited) with old and new values and the CST/RIPE outcome.
 
+### 8.2.2.1 Resource History (Resource Summary)
+
+**Resource History** on Resource Summary shows the lifecycle of the subnet for business users, newest first: assigned, status changed, assignment details edited (with the changed fields), customer details refreshed from BSS, released (with the CST outcome), release reason, partial reassignment started/completed (assigned and unassigned parts), reservation expired, and pool created/updated/deleted/reduced. Each entry shows the customer and service ID as they were at that time, the subnet when it differs (e.g. the original block of a partial reassignment), the status and the user. Technical CST and RIPE sync steps are not shown (they stay in the audit log and CST Sync Monitor). The history is read from the full audit log for that subnet (API: `GET /resources/history?cidr=&entity_id=`), not only the latest events.
+
 ### 8.2.3 Deleted Assignments Report
 
 **Reporting > Deleted Assignments Report** lists every assignment that was deleted, from the `deleted_assignments` audit table (API: `GET /reports/deleted-assignments?date_from=&date_to=&search=`). One row per assignment:

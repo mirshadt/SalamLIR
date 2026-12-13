@@ -1127,6 +1127,25 @@ export async function autoResolveExactDuplicateConflicts() {
   return data;
 }
 
+export type ResourceHistoryEvent = {
+  id: string;
+  timestamp: string;
+  user: string;
+  action: string;
+  label: string;
+  cidr: string;
+  customer: string;
+  service_id: string;
+  status: string;
+  detail: string;
+};
+
+// Lifecycle history of one subnet (assign, release, partial reassignment, edits...) from the full audit log.
+export async function getResourceHistory(cidr: string, entityId: string) {
+  const { data } = await api.get<ResourceHistoryEvent[]>("/resources/history", { params: { cidr, entity_id: entityId } });
+  return data;
+}
+
 export async function getAuditEvents() {
   const { data } = await api.get<AuditEvent[]>("/audit");
   return data;
