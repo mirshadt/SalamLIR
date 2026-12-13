@@ -984,6 +984,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [bulkReleaseFileName, setBulkReleaseFileName] = useState("");
   const [bulkUpdateCsv, setBulkUpdateCsv] = useState("");
   const [bulkUpdateFileName, setBulkUpdateFileName] = useState("");
+  const [bulkUpdateSkipCst, setBulkUpdateSkipCst] = useState(true);
   const [newUser, setNewUser] = useState({ username: "", password: "", role: "operator" as User["role"] });
   const [passwordReset, setPasswordReset] = useState({ userId: "", password: "" });
   const [confirm, setConfirm] = useState<{ title: string; detail: string; action: () => void; destructive?: boolean } | null>(null);
@@ -1753,9 +1754,9 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                     })
                   });
                 }}
-                onEditAssignment={async (assignmentId, changes) => {
+                onEditAssignment={async (assignmentId, changes, skipCstIfUnchanged) => {
                   try {
-                    const result = await editAssignment(assignmentId, changes);
+                    const result = await editAssignment(assignmentId, changes, skipCstIfUnchanged);
                     setNotice({ title: result.changed_fields.length ? "Assignment Updated" : "No Changes", detail: result.message });
                     refresh();
                     return true;
@@ -2030,12 +2031,14 @@ ${errorMessage(error)}`
                 updateFileName={bulkUpdateFileName}
                 onUpdateCsv={setBulkUpdateCsv}
                 onUpdateFileName={setBulkUpdateFileName}
+                updateSkipCst={bulkUpdateSkipCst}
+                onUpdateSkipCst={setBulkUpdateSkipCst}
                 onUpdateAssignments={(dryRun) => run(async () => {
                   const rows = bulkUpdateCsv.split(/\r?\n/).filter(Boolean).length - 1;
-                  if (!dryRun && !window.confirm(`Update ${rows} assignment(s)? Filled cells replace the current values; empty cells keep them. Records held in CST are then listed in Create Migration Job as UpdateLIR. Run Preview first if you have not.`)) {
+                  if (!dryRun && !window.confirm(`Update ${rows} assignment(s)? Filled cells replace the current values; empty cells keep them. Records held in CST are listed in Create Migration Job as UpdateLIR${bulkUpdateSkipCst ? " only when the data CST receives changes" : " for every change"}. Run Preview first if you have not.`)) {
                     return;
                   }
-                  const { data } = await api.post<BulkBatch>("/assignments/bulk-update", { csv_text: bulkUpdateCsv, file_name: bulkUpdateFileName, dry_run: dryRun }, { timeout: 15 * 60 * 1000 });
+                  const { data } = await api.post<BulkBatch>("/assignments/bulk-update", { csv_text: bulkUpdateCsv, file_name: bulkUpdateFileName, dry_run: dryRun, skip_cst_if_unchanged: bulkUpdateSkipCst }, { timeout: 15 * 60 * 1000 });
                   setNotice({ title: dryRun ? "Bulk update preview started" : "Bulk update started", detail: `${data.id} is processing ${data.total_rows} rows${dryRun ? " without changing data" : ""}. Open Details in Bulk Transaction History for per-row results.` });
                   void bulkBatchesQuery.refetch();
                 })}
@@ -3201,7 +3204,7 @@ function ResourceSummary({
   onRelease: (resource: ManagedResource) => void;
   onRetire: (resource: ManagedResource) => void;
   onDeleteRetired: (resource: ManagedResource) => void;
-  onEditAssignment: (assignmentId: string, changes: Record<string, string>) => Promise<boolean>;
+  onEditAssignment: (assignmentId: string, changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<boolean>;
 }) {
   const [editingId, setEditingId] = useState("");
   useEffect(() => setEditingId(""), [resource?.id]);
@@ -3269,8 +3272,8 @@ function ResourceSummary({
           key={assignment.id}
           assignment={assignment}
           onCancel={() => setEditingId("")}
-          onSave={async (changes) => {
-            if (await onEditAssignment(assignment.id, changes)) setEditingId("");
+          onSave={async (changes, skipCstIfUnchanged) => {
+            if (await onEditAssignment(assignment.id, changes, skipCstIfUnchanged)) setEditingId("");
           }}
         />
       ) : null}
@@ -4235,12 +4238,13 @@ function AssignmentEditCard({
   onCancel
 }: {
   assignment: Assignment;
-  onSave: (changes: Record<string, string>) => Promise<void>;
+  onSave: (changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<void>;
   onCancel: () => void;
 }) {
   const original = assignment as unknown as Record<string, unknown>;
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...original }));
   const [saving, setSaving] = useState(false);
+  const [skipCst, setSkipCst] = useState(false);
   const groups = useMemo(() => assignmentEditGroups(assignment.assignment_target_type), [assignment.assignment_target_type]);
   const changes = Object.fromEntries(
     groups
@@ -4268,6 +4272,10 @@ function AssignmentEditCard({
           />
         ))}
         <div className="flex flex-wrap items-center justify-end gap-2">
+          <label className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
+            <input type="checkbox" checked={skipCst} onChange={(event) => setSkipCst(event.target.checked)} className="h-4 w-4 accent-[hsl(var(--primary))]" />
+            Skip CST when CST data does not change (e.g. order number, notes)
+          </label>
           <span className="text-xs text-muted-foreground">{changedCount ? `${changedCount} field(s) changed: ${Object.keys(changes).join(", ")}` : "No changes yet"}</span>
           <Button variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
           <Button
@@ -4275,7 +4283,7 @@ function AssignmentEditCard({
             onClick={async () => {
               setSaving(true);
               try {
-                await onSave(changes);
+                await onSave(changes, skipCst);
               } finally {
                 setSaving(false);
               }
@@ -4635,6 +4643,8 @@ function BulkOperations(props: {
   onUpdateCsv: (value: string) => void;
   onUpdateFileName: (value: string) => void;
   onUpdateAssignments: (dryRun: boolean) => void;
+  updateSkipCst: boolean;
+  onUpdateSkipCst: (value: boolean) => void;
 }) {
   function loadCsv(file: File | undefined, onLoad: (value: string) => void, onFileName: (value: string) => void, normalize?: (value: string) => string) {
     if (!file) {
@@ -4807,6 +4817,12 @@ function BulkOperations(props: {
             <p className="text-sm text-muted-foreground">
               {props.updateCsv ? `${props.updateCsv.split(/\r?\n/).filter(Boolean).length - 1} data rows loaded${props.updateFileName ? ` from ${props.updateFileName}` : ""}` : "No file loaded"}
             </p>
+            <ToggleSwitch
+              label="Skip CST when CST data does not change"
+              description={props.updateSkipCst ? "On: an UpdateLIR is listed in Create Migration Job only when what CST receives changes (organization, contact, region, dates...). Changes to order number, notes or approvals are saved locally only." : "Off: every updated record held in CST is listed in Create Migration Job as UpdateLIR, even when CST would receive the same data."}
+              checked={props.updateSkipCst}
+              onChange={props.onUpdateSkipCst}
+            />
             <div className="rounded-md border bg-muted/20 p-3">
               <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
                 <div>

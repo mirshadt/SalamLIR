@@ -67,6 +67,39 @@ class BulkAssignmentUpdateTest(unittest.TestCase):
         with app.connect() as connection:
             self.assertEqual([item.cidr for item in app.cst_update_candidates(connection)], ["87.101.152.0/30"])
 
+    def send_alpha_to_cst(self):
+        with app.connect() as connection:
+            resource = app.find_resource_by_cidr(connection, "87.101.152.0/30")
+            connection.execute("UPDATE cst_config SET auto_execute = 1")
+        self.addCleanup(setattr, app, "execute_cst_real_api_job", app.execute_cst_real_api_job)
+        app.execute_cst_real_api_job = lambda *args, **kwargs: ("SUCCESS", "", {"accepted": True, "externalApiCalled": True})
+        with app.connect() as connection:
+            app.create_cst_sync_jobs(connection, [(resource, "SEND")], "TEST_SEND")
+
+    def update_candidates(self):
+        with app.connect() as connection:
+            return [item.cidr for item in app.cst_update_candidates(connection)]
+
+    def test_change_cst_does_not_receive_is_not_listed_when_skipped(self):
+        self.send_alpha_to_cst()
+        preview = app.process_assignment_update_bulk("cidr,serviceOrderId,siebelOrderNumber\n87.101.152.0/30,10796921,10796921\n", dry_run=True)
+        self.assertIn("UpdateLIR skipped", preview.output_rows[0].processingMessage)
+        result = app.process_assignment_update_bulk("cidr,serviceOrderId,siebelOrderNumber\n87.101.152.0/30,10796921,10796921\n")
+        self.assertIn("no CST data changed", result.output_rows[0].processingMessage)
+        self.assertEqual(self.update_candidates(), [], "order number is not CST data: no UpdateLIR")
+        self.assertEqual(self.assignment("87.101.152.0/30").siebel_order_number, "10796921", "saved locally")
+
+    def test_cst_data_change_is_listed_even_with_skip(self):
+        self.send_alpha_to_cst()
+        result = app.process_assignment_update_bulk("cidr,fullName\n87.101.152.0/30,New Contact\n")
+        self.assertIn("UpdateLIR listed", result.output_rows[0].processingMessage)
+        self.assertEqual(self.update_candidates(), ["87.101.152.0/30"])
+
+    def test_skip_off_lists_update_for_any_change(self):
+        self.send_alpha_to_cst()
+        app.process_assignment_update_bulk("cidr,notes\n87.101.152.0/30,just a note\n", skip_cst_if_unchanged=False)
+        self.assertEqual(self.update_candidates(), ["87.101.152.0/30"])
+
 
 if __name__ == "__main__":
     unittest.main()
