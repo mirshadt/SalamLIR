@@ -114,6 +114,8 @@ import {
   deleteCstBatch,
   editAssignment,
   getResourceHistory,
+  getDashboardChanges,
+  type ChangeTotals,
   pushPendingCstJobs,
   removeAlreadyAppliedCstJobs,
   reviewCstMigrationJobs,
@@ -1201,6 +1203,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
     void queryClient.invalidateQueries({ queryKey: ["audit"] });
     void queryClient.invalidateQueries({ queryKey: ["resource-history"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard-changes"] });
     void queryClient.invalidateQueries({ queryKey: ["users"] });
     void queryClient.invalidateQueries({ queryKey: ["siebel-config"] });
     void queryClient.invalidateQueries({ queryKey: ["bulk-batches"] });
@@ -2275,6 +2278,133 @@ function ThemeSelector({ theme, onTheme }: { theme: AppTheme; onTheme: (theme: A
     </div>
   );
 }
+type ChangePeriod = "today" | "yesterday" | "7d" | "30d" | "custom";
+
+function localDateText(value: Date) {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
+}
+
+function changePeriodRange(period: ChangePeriod, custom: { from: string; to: string }) {
+  const today = new Date();
+  const shift = (days: number) => { const value = new Date(today); value.setDate(value.getDate() - days); return localDateText(value); };
+  if (period === "today") return { from: shift(0), to: shift(0) };
+  if (period === "yesterday") return { from: shift(1), to: shift(1) };
+  if (period === "7d") return { from: shift(6), to: shift(0) };
+  if (period === "30d") return { from: shift(29), to: shift(0) };
+  return custom;
+}
+
+const CHANGE_PERIOD_LABELS: Record<ChangePeriod, string> = { today: "Today", yesterday: "Yesterday", "7d": "Last 7 days", "30d": "Last 30 days", custom: "Custom" };
+
+// Lifecycle changes in a period (local days), each compared with the period of equal length before it.
+function DashboardChangesPanel() {
+  const [period, setPeriod] = useState<ChangePeriod>("today");
+  const [custom, setCustom] = useState(() => { const today = localDateText(new Date()); return { from: today, to: today }; });
+  const range = changePeriodRange(period, custom);
+  const valid = Boolean(range.from && range.to && range.from <= range.to);
+  const query = useQuery({
+    queryKey: ["dashboard-changes", range.from, range.to],
+    queryFn: () => getDashboardChanges(range.from, range.to),
+    enabled: valid,
+  });
+  const data = query.data;
+  const tiles: Array<{ label: string; key: keyof ChangeTotals; ipsKey?: keyof ChangeTotals; upIsGood?: boolean }> = [
+    { label: "New assignments", key: "assigned", ipsKey: "assigned_ips" },
+    { label: "Released", key: "released", ipsKey: "released_ips" },
+    { label: "Partial reassignments", key: "partial_reassignments" },
+    { label: "Assignments edited", key: "edited" },
+    { label: "CST jobs succeeded", key: "cst_succeeded" },
+    { label: "CST jobs failed", key: "cst_failed" },
+  ];
+  const delta = (key: keyof ChangeTotals) => (data ? data.current[key] - data.previous[key] : 0);
+  const netIps = data ? data.current.assigned_ips - data.current.released_ips : 0;
+  const busiest = data ? Math.max(1, ...data.days.map((day) => day.assigned + day.released + day.edited)) : 1;
+  return (
+    <section className="grid gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-sm font-semibold">Changes over time</p>
+          <p className="text-xs text-muted-foreground">
+            {data ? `${data.period_from === data.period_to ? data.period_from : `${data.period_from} to ${data.period_to}`}, compared with ${data.previous_from === data.previous_to ? data.previous_from : `${data.previous_from} to ${data.previous_to}`}` : "Assignments, releases, edits and CST jobs in the selected period"}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {(Object.keys(CHANGE_PERIOD_LABELS) as ChangePeriod[]).map((item) => (
+            <Button key={item} size="sm" variant={period === item ? "default" : "outline"} onClick={() => setPeriod(item)} aria-pressed={period === item}>
+              {CHANGE_PERIOD_LABELS[item]}
+            </Button>
+          ))}
+          {period === "custom" ? (
+            <span className="flex items-center gap-1 text-xs">
+              <Input type="date" className="h-9 w-[150px]" value={custom.from} onChange={(event) => setCustom((current) => ({ ...current, from: event.target.value }))} aria-label="From date" />
+              <span>to</span>
+              <Input type="date" className="h-9 w-[150px]" value={custom.to} onChange={(event) => setCustom((current) => ({ ...current, to: event.target.value }))} aria-label="To date" />
+            </span>
+          ) : null}
+          <Button size="sm" variant="ghost" onClick={() => void query.refetch()} disabled={query.isFetching || !valid} aria-label="Refresh changes">
+            <RefreshCcw className={cn("h-4 w-4", query.isFetching ? "animate-spin" : "")} />
+          </Button>
+        </div>
+      </div>
+      {!valid ? <p className="text-sm text-muted-foreground">Choose a From date on or before the To date.</p> : null}
+      {query.isError ? <p className="text-sm text-destructive">Changes could not be loaded: {errorMessage(query.error)}</p> : null}
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+        {tiles.map((tile) => {
+          const change = delta(tile.key);
+          return (
+            <div key={tile.key} className="rounded-md border bg-card p-3">
+              <p className="text-xs font-medium text-muted-foreground">{tile.label}</p>
+              <p className="mt-1 text-2xl font-semibold">{data ? formatHosts(data.current[tile.key]) : "–"}</p>
+              {tile.ipsKey && data ? <p className="text-xs text-muted-foreground">{formatHosts(data.current[tile.ipsKey])} IPs</p> : null}
+              <p className="mt-1 text-xs text-muted-foreground">
+                {data ? `${change > 0 ? "▲" : change < 0 ? "▼" : "="} ${change > 0 ? "+" : ""}${change} vs previous (${formatHosts(data.previous[tile.key])})` : query.isLoading ? "Loading…" : ""}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+      {data ? (
+        <p className="text-xs text-muted-foreground">
+          Net IP change: <span className="font-semibold text-foreground">{netIps > 0 ? "+" : ""}{formatHosts(netIps)}</span> IPs ({formatHosts(data.current.assigned_ips)} assigned, {formatHosts(data.current.released_ips)} released)
+        </p>
+      ) : null}
+      {data && data.days.length > 1 ? (
+        <div className="max-h-[320px] overflow-auto rounded-md border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Day</TableHead>
+                <TableHead>Assigned</TableHead>
+                <TableHead>Released</TableHead>
+                <TableHead>Edited</TableHead>
+                <TableHead className="w-[40%]">Activity</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {[...data.days].reverse().map((day) => {
+                const total = day.assigned + day.released + day.edited;
+                return (
+                  <TableRow key={day.date}>
+                    <TableCell className="font-medium">{day.date}</TableCell>
+                    <TableCell>{day.assigned} <span className="text-xs text-muted-foreground">({formatHosts(day.assigned_ips)} IPs)</span></TableCell>
+                    <TableCell>{day.released} <span className="text-xs text-muted-foreground">({formatHosts(day.released_ips)} IPs)</span></TableCell>
+                    <TableCell>{day.edited}</TableCell>
+                    <TableCell>
+                      <span className="block h-2 rounded bg-muted">
+                        <span className="block h-2 rounded bg-primary" style={{ width: `${Math.round((total / busiest) * 100)}%` }} />
+                      </span>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 function ExecutiveDashboard({
   stats,
   resources,
@@ -2414,6 +2544,8 @@ function ExecutiveDashboard({
           <HomeMetric label="Total Pool Size" value={formatHosts(totalIps)} detail={`${totalPools} allocated pool${totalPools === 1 ? "" : "s"}`} tone="cyan" emphasis />
         </div>
       </section>
+
+      <DashboardChangesPanel />
 
       <section className="grid gap-3">
         <div className="flex flex-wrap items-end justify-between gap-3">

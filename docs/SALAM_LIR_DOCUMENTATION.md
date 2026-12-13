@@ -123,6 +123,10 @@ flowchart LR
 
 ## 8. Main User Workflows
 
+### 8.0 Dashboard: Changes over Time
+
+Under the dashboard metric cards (unchanged), **Changes over time** shows what changed in a period: **Today**, **Yesterday**, **Last 7 days**, **Last 30 days** or a **Custom** date range, in the browser's local time. Tiles: new assignments (and their IPs), released (and IPs), partial reassignments, assignments edited (edits, status changes, BSS refreshes), CST jobs succeeded and CST jobs failed. Each tile compares with the period of the same length just before (e.g. today vs yesterday, last 7 days vs the 7 days before), and the net IP change is shown. Periods longer than a day list each day with a small activity bar. Counts come from the audit log and CST Sync Monitor jobs (API: `GET /dashboard/changes?date_from=&date_to=&tz_offset_minutes=`).
+
 ### 8.1 Resource Registry
 
 Resource Registry contains panels for:
