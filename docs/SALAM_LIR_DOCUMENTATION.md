@@ -146,6 +146,8 @@ Assignment Management supports:
 - Creating the assignment
 - Suspending, resuming, refreshing BSS, or releasing existing assignments
 
+Selecting by **start and end IP** accepts any range inside available subnets. A range that is not one CIDR block is split into the fewest CIDR blocks that cover it exactly, and one assignment is created per block with the same details: for example 80.240.64.0 - 80.240.68.255 (1,280 IPs) becomes 80.240.64.0/22 and 80.240.68.0/24. The Assignment Summary lists the blocks, total and usable IPs. Blocks are created in order; if one fails, the ones already created are listed and the rest are not created. At most 64 blocks per range.
+
 Individual customer details ask for **accessTechnology** and **regionId** (a CST region list), the two attributes CST receives for an Individual record; Create Assignment stays disabled until both are chosen. Switching the target from Business to Individual or Internal clears the pending-BSS placeholders (customer, region, service description and so on) instead of carrying them over.
 
 ### 8.2.1 Loading New IP Assignments in Bulk
