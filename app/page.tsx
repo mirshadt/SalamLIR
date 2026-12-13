@@ -11,6 +11,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  ExternalLink,
   FileDown,
   Gauge,
   GitBranch,
@@ -897,6 +898,8 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [globalSearch, setGlobalSearch] = useState("");
   const [globalSearchFilters, setGlobalSearchFilters] = useState<SearchFilterCriterion[]>([]);
+  // This window shows only Global Search results (opened with "Pop out"); see searchPopoutUrl.
+  const [searchPopout, setSearchPopout] = useState(false);
   const [activeRegistryPanel, setActiveRegistryPanel] = useState<RegistryPanelId>("subnet-navigator");
   const [poolForm, setPoolForm] = useState({ cidr: "10.24.0.0/16", name: "Private IPv4 Allocation", region: "Riyadh", description: "Private allocation registered locally. Public allocations are synchronized from RIPE." });
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
@@ -1139,6 +1142,15 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
 
   useEffect(() => {
     const applyRoute = () => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("popout") === "search") {
+        setSearchPopout(true);
+        setView("search");
+        setGlobalSearch(params.get("q") ?? "");
+        setGlobalSearchFilters(parseSearchFiltersParam(params.get("filters")));
+        setRouteReady(true);
+        return;
+      }
       const nextView = viewFromPath(window.location.pathname);
       setView(nextView);
       const resourceId = new URLSearchParams(window.location.search).get("resourceId");
@@ -1218,8 +1230,22 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     }
   }, [view]);
 
+  // The main window opens a resource clicked in a popped-out Search Results window.
   useEffect(() => {
-    if (!routeReady) {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.data?.type !== SEARCH_POPOUT_OPEN_MESSAGE) return;
+      const resourceId = String(event.data.resourceId ?? "");
+      if (!resourceId) return;
+      setSelectedResourceId(resourceId);
+      setView("summary");
+      window.focus();
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  useEffect(() => {
+    if (!routeReady || searchPopout) {
       return;
     }
     const nextRoute = routeForView(view, selectedResourceId);
@@ -1289,6 +1315,15 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     setView(nextView);
   };
   const openResource = (resource: ManagedResource) => {
+    if (searchPopout && window.opener && !window.opener.closed) {
+      // Popped-out results: the Resource Summary opens in the main window.
+      window.opener.postMessage({ type: SEARCH_POPOUT_OPEN_MESSAGE, resourceId: resource.id }, window.location.origin);
+      return;
+    }
+    if (searchPopout) {
+      // Main window closed: continue in this window as the full app.
+      setSearchPopout(false);
+    }
     setSelectedResourceId(resource.id);
     setView("summary");
   };
@@ -1310,6 +1345,35 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
       });
     }
   };
+
+  if (searchPopout) {
+    return (
+      <main className="min-h-screen px-4 py-4">
+        <div className="mx-auto grid max-w-[1800px] gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h1 className="text-xl font-semibold">Global Search · Search Results</h1>
+              <p className="text-xs text-muted-foreground">Pop-out window. Selecting a CIDR opens its Resource Summary in the main window.</p>
+            </div>
+            <Badge variant={registryUnavailable ? "danger" : "success"}>SQLite {registryUnavailable ? "unavailable" : "online"}</Badge>
+          </div>
+          <GlobalSearchPanel
+            resources={resources}
+            query={globalSearch}
+            filters={globalSearchFilters}
+            isRefreshing={poolsQuery.isFetching || assignmentsQuery.isFetching || conflictsQuery.isFetching}
+            lastUpdated={Math.max(poolsQuery.dataUpdatedAt, assignmentsQuery.dataUpdatedAt, conflictsQuery.dataUpdatedAt)}
+            onQuery={setGlobalSearch}
+            onFilters={setGlobalSearchFilters}
+            onRefresh={refresh}
+            onOpen={openResource}
+            scope="global-search-popout"
+            fullHeight
+          />
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen px-4 py-4 md:px-6">
@@ -1942,6 +2006,11 @@ ${errorMessage(error)}`
                 onFilters={setGlobalSearchFilters}
                 onRefresh={refresh}
                 onOpen={openResource}
+                onPopOut={() => {
+                  const popout = window.open(searchPopoutUrl(globalSearch, globalSearchFilters), "salam-search-results", "popup,width=1440,height=900");
+                  if (popout) popout.focus();
+                  else setNotice({ title: "Pop-out Blocked", detail: "The browser blocked the new window. Allow pop-ups for this site and try again." });
+                }}
               />
             ) : null}
             {view === "reports" ? (
@@ -4924,6 +4993,8 @@ type GlobalSearchPanelProps = {
   onRefresh: () => void;
   onOpen: (resource: ManagedResource) => void;
   scope?: string;
+  onPopOut?: () => void;
+  fullHeight?: boolean;
 };
 
 function GlobalSearch(props: GlobalSearchPanelProps) {
@@ -4945,7 +5016,9 @@ function GlobalSearchPanel({
   onFilters,
   onRefresh,
   onOpen,
-  scope = "global-search"
+  scope = "global-search",
+  onPopOut,
+  fullHeight = false
 }: GlobalSearchPanelProps) {
   const [draftFilter, setDraftFilter] = useState<{ field: SearchFilterField; value: string }>({ field: "administrativeStatus", value: "" });
   const results = filterResources(resources, query, filters).sort((left, right) => left.startNumber - right.startNumber || left.prefix - right.prefix || resourceTypeLabel(left).localeCompare(resourceTypeLabel(right)));
@@ -5023,11 +5096,21 @@ function GlobalSearchPanel({
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>Search Results</CardTitle>
-          <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <CardTitle>Search Results</CardTitle>
+              <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
+            </div>
+            {onPopOut ? (
+              <Button variant="outline" size="sm" onClick={onPopOut} title="Open the results in a separate window">
+                <ExternalLink className="h-4 w-4" />
+                Pop out
+              </Button>
+            ) : null}
+          </div>
         </CardHeader>
         <CardContent>
-          <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} />
+          <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} heightClass={fullHeight ? "max-h-[calc(100vh-330px)] min-h-[320px]" : undefined} />
         </CardContent>
       </Card>
     </div>
@@ -5039,16 +5122,18 @@ function GlobalSearchResultsTable({
   onOpen,
   scope,
   actions,
-  empty = "No matching resources."
+  empty = "No matching resources.",
+  heightClass = "max-h-[560px]"
 }: {
   resources: ManagedResource[];
   onOpen: (resource: ManagedResource) => void;
   scope: string;
   actions?: (resource: ManagedResource) => React.ReactNode;
   empty?: string;
+  heightClass?: string;
 }) {
   return (
-    <div className="max-h-[560px] overflow-auto rounded-md border">
+    <div className={cn(heightClass, "overflow-auto rounded-md border")}>
       <Table>
         <TableHeader>
           <TableRow>
@@ -7116,6 +7201,29 @@ function breadcrumbsForView(view: ViewKey, resource: ManagedResource | null): Ar
     { label: "Home", view: "executive" },
     { label: navigation.find((item) => item.id === view)?.label ?? "Current Page" }
   ];
+}
+
+const SEARCH_POPOUT_OPEN_MESSAGE = "salam-search-popout-open-resource";
+
+// A separate window with only the Search Results; it starts from the current search and filters.
+function searchPopoutUrl(query: string, filters: SearchFilterCriterion[]) {
+  const params = new URLSearchParams({ popout: "search" });
+  if (query.trim()) params.set("q", query);
+  if (filters.length) params.set("filters", JSON.stringify(filters.map(({ field, value }) => ({ field, value }))));
+  return `${viewRoutes.search}?${params.toString()}`;
+}
+
+function parseSearchFiltersParam(value: string | null): SearchFilterCriterion[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && SEARCH_FILTER_FIELDS.some((field) => field.value === item.field) && typeof item.value === "string")
+      .map((item) => ({ id: createSearchFilterId(), field: item.field as SearchFilterField, value: item.value }));
+  } catch {
+    return [];
+  }
 }
 
 function viewFromPath(pathname: string): ViewKey {

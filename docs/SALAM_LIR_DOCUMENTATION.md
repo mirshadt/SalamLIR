@@ -209,6 +209,10 @@ Deletions from before the table existed are rebuilt from the audit trail at star
 
 **Restore CST-held blocks** (API: `POST /reports/deleted-assignments/restore?dry_run=true|false`) first shows a preview, then on confirmation re-creates every "Can be restored" subnet locally as an unassigned free block with the same resource UUID and Transaction ID as the CST record. Bigger free blocks that swallowed it are split around it. It also fills the Transaction ID of older report rows. CST is not called. Restored subnets that CST still shows as assigned get their UpdateLIR to Unassigned from Create Migration Job. Running it again changes nothing.
 
+### 8.2.4 Global Search Pop-out
+
+In **Global Search**, **Pop out** on the Search Results card opens the results in a separate browser window, starting with the current search text and filters. The window has its own search box, filters, Refresh and Export CSV, and a taller results table. Selecting a CIDR there opens its Resource Summary in the main window; if the main window was closed, the pop-out continues as the full app. If the browser blocks the window, allow pop-ups for the site.
+
 ### 8.3 Administration
 
 Administration contains:
