@@ -100,6 +100,38 @@ class BulkAssignmentUpdateTest(unittest.TestCase):
         app.process_assignment_update_bulk("cidr,notes\n87.101.152.0/30,just a note\n", skip_cst_if_unchanged=False)
         self.assertEqual(self.update_candidates(), ["87.101.152.0/30"])
 
+    def test_stop_ends_batch_before_next_row_and_rest_can_be_resubmitted(self):
+        from fastapi import BackgroundTasks
+        csv_text = "cidr,fullName\n87.101.152.0/30,First\n87.101.152.4/30,Second\n"
+        batch = app.create_bulk_batch("ASSIGNMENT_UPDATE", app.BulkCsvRequest(csv_text=csv_text, file_name="t.csv"))
+        original = app.edit_assignment
+        def edit_then_stop(*args, **kwargs):
+            result = original(*args, **kwargs)
+            app.stop_bulk_batch(batch.id)  # user clicks Stop while row 1 is in progress
+            return result
+        self.addCleanup(setattr, app, "edit_assignment", original)
+        app.edit_assignment = edit_then_stop
+        app.run_bulk_batch(batch.id, "ASSIGNMENT_UPDATE", csv_text)
+        app.edit_assignment = original
+        stopped = app.get_bulk_batch(batch.id)
+        self.assertEqual(stopped.status, "STOPPED")
+        self.assertEqual(self.assignment("87.101.152.0/30").full_name, "First", "the row in progress finished")
+        self.assertEqual(self.assignment("87.101.152.4/30").full_name, "Test Contact", "no row after the stop")
+        self.assertEqual(stopped.resubmittable_rows, 1)
+        tasks = BackgroundTasks()
+        again = app.resubmit_failed_bulk_rows(batch.id, tasks)
+        for task in tasks.tasks:
+            task.func(*task.args, **task.kwargs)
+        self.assertEqual(app.get_bulk_batch(again.id).status, "COMPLETED")
+        self.assertEqual(self.assignment("87.101.152.4/30").full_name, "Second")
+
+    def test_restart_marks_orphaned_running_batch_stopped(self):
+        batch = app.create_bulk_batch("ASSIGNMENT_UPDATE", app.BulkCsvRequest(csv_text="cidr,fullName\n87.101.152.0/30,X\n"))
+        app.init_db()  # API restart: nobody runs it any more
+        self.assertEqual(app.get_bulk_batch(batch.id).status, "STOPPED")
+        with self.assertRaises(app.HTTPException):
+            app.stop_bulk_batch(batch.id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -309,6 +309,12 @@ export type BulkBatch = {
   resubmittable_rows?: number;
 };
 
+// Stop a running bulk batch: it ends before its next row; rows not processed can be resubmitted.
+export async function stopBulkBatch(batchId: string) {
+  const { data } = await api.post<BulkBatch>(`/bulk/batches/${batchId}/stop`);
+  return data;
+}
+
 export async function resubmitFailedBulkRows(batchId: string) {
   const { data } = await api.post<BulkBatch>(`/bulk/batches/${batchId}/resubmit-failed`);
   return data;

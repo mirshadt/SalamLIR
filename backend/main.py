@@ -5672,6 +5672,7 @@ def init_db() -> None:
             if column not in discrepancy_columns:
                 connection.execute(f"ALTER TABLE ripe_allocation_discrepancies ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         recover_interrupted_ripe_applies(connection, RIPE_APPLY_STALE_AT_STARTUP_SECONDS)
+        recover_interrupted_bulk_batches(connection)
         bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
         for column in ("csv_text", "options_json", "parent_batch_id"):
             if column not in bulk_columns:
@@ -10782,6 +10783,11 @@ def complete_bulk_batch(batch_id: str, result: BulkImportResult, started: float)
     duration_ms = int((time.perf_counter() - started) * 1000)
     status = "COMPLETED_WITH_ERRORS" if result.blocked else "COMPLETED"
     error_summary = "\n".join(result.errors[:20])
+    with BULK_STATE_LOCK:
+        stopped = batch_id in BULK_STOP_REQUESTS
+    if stopped:
+        status = "STOPPED"
+        error_summary = "\n".join([BULK_STOPPED_MESSAGE, *result.errors[:19]])
     with connect() as connection:
         connection.execute(
             """
@@ -10814,7 +10820,7 @@ def fail_bulk_batch(batch_id: str, error: Exception, started: float) -> None:
         connection.execute(
             """
             UPDATE bulk_batches
-            SET status = 'FAILED', failure_count = 1, blocked_count = 1, completed_at = ?,
+            SET status = CASE WHEN status = 'STOPPED' THEN 'STOPPED' ELSE 'FAILED' END, failure_count = 1, blocked_count = 1, completed_at = ?,
                 duration_ms = ?, error_summary = ?, result_json = ?
             WHERE id = ?
             """,
@@ -10823,8 +10829,82 @@ def fail_bulk_batch(batch_id: str, error: Exception, started: float) -> None:
         record_audit(connection, "Bulk Transaction Failed", "bulk_batch", batch_id, "", str(error))
 
 
+# Stopping a bulk batch: the batch is marked STOPPED at once; the worker stops before its next row (the row
+# in progress finishes, so nothing is half-saved). Rows not processed are reported as FAILED_NOT_PROCESSED,
+# so "Resubmit Failed" can run them later.
+BULK_STOP_REQUESTS: set[str] = set()
+BULK_RUNNING: set[str] = set()
+BULK_STATE_LOCK = threading.Lock()
+BULK_CONTEXT = threading.local()
+BULK_STOPPED_MESSAGE = "Stopped by user; rows not processed can be resubmitted"
+
+
+def bulk_stop_requested() -> bool:
+    batch_id = getattr(BULK_CONTEXT, "batch_id", "")
+    with BULK_STATE_LOCK:
+        return bool(batch_id) and batch_id in BULK_STOP_REQUESTS
+
+
+def bulk_rows(csv_text: object, output_rows: list[BulkOutputRow]):
+    """The CSV rows with their input row numbers; ends early (reporting the rest) when the batch is stopped."""
+    rows = csv_rows(csv_text)
+    for offset, row in enumerate(rows):
+        if bulk_stop_requested():
+            for later in range(offset, len(rows)):
+                output_rows.append(BulkOutputRow(
+                    inputRowNumber=later + 2, processingStatus="FAILED_NOT_PROCESSED", processingMessage="Not processed: the batch was stopped",
+                    generatedCidr=csv_value(rows[later], "cidr", "Ip Address", "StartIP"), cstValidationStatus="NOT_EVALUATED",
+                ))
+            return
+        yield offset + 2, row
+
+
+def recover_interrupted_bulk_batches(connection: sqlite3.Connection) -> int:
+    """Batches left RUNNING by an API restart (their worker is gone) are marked STOPPED."""
+    with BULK_STATE_LOCK:
+        running = sorted(BULK_RUNNING)
+    marks = ",".join("?" for _ in running) or "''"
+    return connection.execute(
+        f"UPDATE bulk_batches SET status = 'STOPPED', completed_at = ?, error_summary = ? WHERE status = 'RUNNING' AND id NOT IN ({marks})",
+        (now_iso(), "Interrupted: the API restarted while this batch was running. Rows saved before that are kept; load the rest from a file.", *running),
+    ).rowcount
+
+
+@app.post("/bulk/batches/{batch_id}/stop", response_model=BulkBatch)
+def stop_bulk_batch(batch_id: str) -> BulkBatch:
+    with connect() as connection:
+        row = connection.execute("SELECT * FROM bulk_batches WHERE id = ?", (batch_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Bulk batch not found")
+        if str(row["status"]) != "RUNNING":
+            raise HTTPException(status_code=409, detail=f"Batch is {row['status']}; only a running batch can be stopped")
+        with BULK_STATE_LOCK:
+            BULK_STOP_REQUESTS.add(batch_id)
+            alive = batch_id in BULK_RUNNING
+        connection.execute(
+            "UPDATE bulk_batches SET status = 'STOPPED', completed_at = ?, error_summary = ? WHERE id = ?",
+            (now_iso(), BULK_STOPPED_MESSAGE if alive else "Stopped: no worker was running it (API restarted); load the remaining rows from a file", batch_id),
+        )
+        record_audit(connection, "Bulk Transaction Stopped", "bulk_batch", batch_id, "RUNNING", "STOPPED")
+        row = connection.execute("SELECT * FROM bulk_batches WHERE id = ?", (batch_id,)).fetchone()
+    return bulk_batch_from_row(row)
+
+
 def run_bulk_batch(batch_id: str, operation_type: str, csv_text: str, allocated_pool: bool = False, allow_conflicts: bool = False, skip_cst_if_unchanged: bool = True) -> None:
     started = time.perf_counter()
+    BULK_CONTEXT.batch_id = batch_id
+    with BULK_STATE_LOCK:
+        BULK_RUNNING.add(batch_id)
+    try:
+        run_bulk_batch_rows(batch_id, operation_type, csv_text, allocated_pool, allow_conflicts, skip_cst_if_unchanged, started)
+    finally:
+        BULK_CONTEXT.batch_id = ""
+        with BULK_STATE_LOCK:
+            BULK_RUNNING.discard(batch_id)
+            BULK_STOP_REQUESTS.discard(batch_id)
+
+
+def run_bulk_batch_rows(batch_id: str, operation_type: str, csv_text: str, allocated_pool: bool, allow_conflicts: bool, skip_cst_if_unchanged: bool, started: float) -> None:
     try:
         with DB_WRITE_LOCK:
             if operation_type == "POOL_IMPORT":
@@ -10850,7 +10930,7 @@ def process_pool_bulk(csv_text: object, allocated_pool: bool = False) -> BulkImp
     imported = 0
     errors: list[str] = []
     output_rows: list[BulkOutputRow] = []
-    for index, row in enumerate(csv_rows(csv_text), start=2):
+    for index, row in bulk_rows(csv_text, output_rows):
         try:
             networks, name, region, maintainer, description = pool_networks_from_bulk_row(row)
             row_allocated_pool = allocated_pool or csv_truthy(csv_value(row, "allocated_pool", "allocatedPool", "is_allocated_pool", "Allocated Pool"))
@@ -12034,7 +12114,7 @@ def process_assignment_bulk(csv_text: object, allow_conflicts: bool = False) -> 
     imported = 0
     errors: list[str] = []
     output_rows: list[BulkOutputRow] = []
-    for index, row in enumerate(csv_rows(csv_text), start=2):
+    for index, row in bulk_rows(csv_text, output_rows):
         row_output_start = len(output_rows)
         extra_columns = csv_value(row, "_extra_columns")
         if extra_columns:
@@ -12573,7 +12653,7 @@ def process_assignment_release_bulk(csv_text: object, dry_run: bool = False) -> 
     errors: list[str] = []
     output_rows: list[BulkOutputRow] = []
     seen_ids: set[str] = set()
-    for index, row in enumerate(csv_rows(csv_text), start=2):
+    for index, row in bulk_rows(csv_text, output_rows):
         cidr_text = csv_value(row, "cidr")
         try:
             if csv_value(row, "_extra_columns"):
@@ -12687,7 +12767,7 @@ def process_assignment_update_bulk(csv_text: object, dry_run: bool = False, skip
     output_rows: list[BulkOutputRow] = []
     seen: set[str] = set()
     field_map = bulk_update_field_map()
-    for index, row in enumerate(csv_rows(csv_text), start=2):
+    for index, row in bulk_rows(csv_text, output_rows):
         cidr_text = csv_value(row, "cidr")
         try:
             if csv_value(row, "_extra_columns"):
