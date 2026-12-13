@@ -1230,6 +1230,27 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     }
   }, [view]);
 
+  // Popped-out results follow the main window's search text and filters.
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const channel = new BroadcastChannel(SEARCH_POPOUT_CHANNEL);
+    if (searchPopout) {
+      channel.onmessage = (event) => {
+        if (event.data?.type !== "search-state") return;
+        setGlobalSearch(String(event.data.query ?? ""));
+        setGlobalSearchFilters(parseSearchFiltersParam(JSON.stringify(event.data.filters ?? [])));
+      };
+      channel.postMessage({ type: "search-state-request" });
+    } else {
+      const send = () => channel.postMessage({ type: "search-state", query: globalSearch, filters: globalSearchFilters.map(({ field, value }) => ({ field, value })) });
+      channel.onmessage = (event) => {
+        if (event.data?.type === "search-state-request") send();
+      };
+      send();
+    }
+    return () => channel.close();
+  }, [searchPopout, globalSearch, globalSearchFilters]);
+
   // The main window opens a resource clicked in a popped-out Search Results window.
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -1358,30 +1379,11 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   };
 
   if (searchPopout) {
+    // Only the Search Results area; the search text and filters follow the main window.
+    const popoutResults = filterResources(resources, globalSearch, globalSearchFilters).sort((left, right) => left.startNumber - right.startNumber || left.prefix - right.prefix || resourceTypeLabel(left).localeCompare(resourceTypeLabel(right)));
     return (
-      <main className="min-h-screen px-4 py-4">
-        <div className="mx-auto grid max-w-[1800px] gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h1 className="text-xl font-semibold">Global Search · Search Results</h1>
-              <p className="text-xs text-muted-foreground">Pop-out window. Selecting a CIDR opens its Resource Summary in the main window.</p>
-            </div>
-            <Badge variant={registryUnavailable ? "danger" : "success"}>SQLite {registryUnavailable ? "unavailable" : "online"}</Badge>
-          </div>
-          <GlobalSearchPanel
-            resources={resources}
-            query={globalSearch}
-            filters={globalSearchFilters}
-            isRefreshing={poolsQuery.isFetching || assignmentsQuery.isFetching || conflictsQuery.isFetching}
-            lastUpdated={Math.max(poolsQuery.dataUpdatedAt, assignmentsQuery.dataUpdatedAt, conflictsQuery.dataUpdatedAt)}
-            onQuery={setGlobalSearch}
-            onFilters={setGlobalSearchFilters}
-            onRefresh={refresh}
-            onOpen={openResource}
-            scope="global-search-popout"
-            fullHeight
-          />
-        </div>
+      <main className="min-h-screen p-3">
+        <GlobalSearchResultsCard results={popoutResults} onOpen={openResource} scope="global-search-popout" fullHeight />
       </main>
     );
   }
@@ -5121,25 +5123,45 @@ function GlobalSearchPanel({
           </div>
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <CardTitle>Search Results</CardTitle>
-              <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
-            </div>
-            {onPopOut ? (
-              <Button variant="outline" size="icon" onClick={onPopOut} title="Pop out results" aria-label="Pop out results">
-                <ExternalLink className="h-4 w-4" />
-              </Button>
-            ) : null}
-          </div>
-        </CardHeader>
-        <CardContent>
-          <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} heightClass={fullHeight ? "max-h-[calc(100vh-330px)] min-h-[320px]" : undefined} />
-        </CardContent>
-      </Card>
+      <GlobalSearchResultsCard results={results} onOpen={onOpen} scope={scope} onPopOut={onPopOut} fullHeight={fullHeight} />
     </div>
+  );
+}
+
+function GlobalSearchResultsCard({
+  results,
+  onOpen,
+  scope,
+  onPopOut,
+  fullHeight = false
+}: {
+  results: ManagedResource[];
+  onOpen: (resource: ManagedResource) => void;
+  scope: string;
+  onPopOut?: () => void;
+  fullHeight?: boolean;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <CardTitle>Search Results</CardTitle>
+            <CardDescription>
+              {results.length} matching resources. {fullHeight ? "Select a CIDR to open its Resource Summary in the main window." : "Select any result to open the Resource Summary page."}
+            </CardDescription>
+          </div>
+          {onPopOut ? (
+            <Button variant="outline" size="icon" onClick={onPopOut} title="Pop out results" aria-label="Pop out results">
+              <ExternalLink className="h-4 w-4" />
+            </Button>
+          ) : null}
+        </div>
+      </CardHeader>
+      <CardContent>
+        <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} heightClass={fullHeight ? "max-h-[calc(100vh-150px)] min-h-[240px]" : undefined} />
+      </CardContent>
+    </Card>
   );
 }
 
@@ -7230,8 +7252,10 @@ function breadcrumbsForView(view: ViewKey, resource: ManagedResource | null): Ar
 }
 
 const SEARCH_POPOUT_OPEN_MESSAGE = "salam-search-popout-open-resource";
+const SEARCH_POPOUT_CHANNEL = "salam-search-results";
 
-// A separate window with only the Search Results; it starts from the current search and filters.
+// A separate window with only the Search Results area; it starts from the current search and filters
+// and follows later changes made in the main window.
 function searchPopoutUrl(query: string, filters: SearchFilterCriterion[]) {
   const params = new URLSearchParams({ popout: "search" });
   if (query.trim()) params.set("q", query);

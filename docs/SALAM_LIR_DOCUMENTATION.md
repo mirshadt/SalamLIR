@@ -213,7 +213,7 @@ Deletions from before the table existed are rebuilt from the audit trail at star
 
 ### 8.2.4 Global Search Pop-out
 
-In **Global Search**, the pop-out icon (tooltip "Pop out results") on the Search Results card opens the results in a separate browser window, starting with the current search text and filters. The window has its own search box, filters, Refresh and Export CSV, and a taller results table. Selecting a CIDR there opens its Resource Summary in the main window; if the main window was closed, the pop-out continues as the full app. If the browser blocks the window, allow pop-ups for the site.
+In **Global Search**, the pop-out icon (tooltip "Pop out results") on the Search Results card opens only the Search Results area in a separate browser window, using the full window height. It shows the results of the main window's search text and filters and follows them as they change there (same browser, same site). Selecting a CIDR in the pop-out opens its Resource Summary in the main window; if the main window was closed, the pop-out continues as the full app. If the browser blocks the window, allow pop-ups for the site.
 
 ### 8.3 Administration
 
