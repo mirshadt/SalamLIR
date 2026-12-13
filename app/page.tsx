@@ -11,6 +11,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  ExternalLink,
   FileDown,
   Gauge,
   GitBranch,
@@ -897,6 +898,8 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [globalSearch, setGlobalSearch] = useState("");
   const [globalSearchFilters, setGlobalSearchFilters] = useState<SearchFilterCriterion[]>([]);
+  // This window shows only Global Search results (opened with "Pop out"); see searchPopoutUrl.
+  const [searchPopout, setSearchPopout] = useState(false);
   const [activeRegistryPanel, setActiveRegistryPanel] = useState<RegistryPanelId>("subnet-navigator");
   const [poolForm, setPoolForm] = useState({ cidr: "10.24.0.0/16", name: "Private IPv4 Allocation", region: "Riyadh", description: "Private allocation registered locally. Public allocations are synchronized from RIPE." });
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
@@ -1139,6 +1142,15 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
 
   useEffect(() => {
     const applyRoute = () => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("popout") === "search") {
+        setSearchPopout(true);
+        setView("search");
+        setGlobalSearch(params.get("q") ?? "");
+        setGlobalSearchFilters(parseSearchFiltersParam(params.get("filters")));
+        setRouteReady(true);
+        return;
+      }
       const nextView = viewFromPath(window.location.pathname);
       setView(nextView);
       const resourceId = new URLSearchParams(window.location.search).get("resourceId");
@@ -1218,8 +1230,22 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     }
   }, [view]);
 
+  // The main window opens a resource clicked in a popped-out Search Results window.
   useEffect(() => {
-    if (!routeReady) {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin || event.data?.type !== SEARCH_POPOUT_OPEN_MESSAGE) return;
+      const resourceId = String(event.data.resourceId ?? "");
+      if (!resourceId) return;
+      setSelectedResourceId(resourceId);
+      setView("summary");
+      window.focus();
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  useEffect(() => {
+    if (!routeReady || searchPopout) {
       return;
     }
     const nextRoute = routeForView(view, selectedResourceId);
@@ -1289,27 +1315,76 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     setView(nextView);
   };
   const openResource = (resource: ManagedResource) => {
+    if (searchPopout && window.opener && !window.opener.closed) {
+      // Popped-out results: the Resource Summary opens in the main window.
+      window.opener.postMessage({ type: SEARCH_POPOUT_OPEN_MESSAGE, resourceId: resource.id }, window.location.origin);
+      return;
+    }
+    if (searchPopout) {
+      // Main window closed: continue in this window as the full app.
+      setSearchPopout(false);
+    }
     setSelectedResourceId(resource.id);
     setView("summary");
   };
   const submitAssignment = async () => {
     let payload: AssignmentPayload | null = null;
+    const created: Assignment[] = [];
+    let payloads: AssignmentPayload[] = [];
     try {
-      payload = buildAssignmentPayload(assignmentForm, poolAssignmentDraft, resources);
-      const { data } = await api.post<Assignment>("/assignments", payload);
+      payloads = buildAssignmentPayloads(assignmentForm, poolAssignmentDraft, resources);
+      // A range of several CIDR blocks: one assignment each, in order; stop at the first failure.
+      for (const next of payloads) {
+        payload = next;
+        const { data } = await api.post<Assignment>("/assignments", next);
+        created.push(data);
+      }
       setSiebelMatches([]);
       refresh();
       setNotice({
-        title: "Assignment Created",
-        detail: assignmentResultDetail("Success", data)
+        title: created.length > 1 ? `${created.length} Assignments Created` : "Assignment Created",
+        detail: created.length > 1
+          ? created.map((item) => `${item.cidr} (${item.start} - ${item.end})`).join("\n")
+          : assignmentResultDetail("Success", created[0])
       });
     } catch (error) {
+      if (created.length) refresh();
+      const done = created.length ? `Created before the failure: ${created.map((item) => item.cidr).join(", ")}\nNot created: ${payloads.slice(created.length).map((item) => item.cidr).join(", ")}\n\n` : "";
       setNotice({
-        title: "Assignment Failed",
-        detail: assignmentFailureDetail(payload ?? assignmentForm, error)
+        title: created.length ? "Assignment Partly Created" : "Assignment Failed",
+        detail: done + assignmentFailureDetail(payload ?? assignmentForm, error)
       });
     }
   };
+
+  if (searchPopout) {
+    return (
+      <main className="min-h-screen px-4 py-4">
+        <div className="mx-auto grid max-w-[1800px] gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h1 className="text-xl font-semibold">Global Search · Search Results</h1>
+              <p className="text-xs text-muted-foreground">Pop-out window. Selecting a CIDR opens its Resource Summary in the main window.</p>
+            </div>
+            <Badge variant={registryUnavailable ? "danger" : "success"}>SQLite {registryUnavailable ? "unavailable" : "online"}</Badge>
+          </div>
+          <GlobalSearchPanel
+            resources={resources}
+            query={globalSearch}
+            filters={globalSearchFilters}
+            isRefreshing={poolsQuery.isFetching || assignmentsQuery.isFetching || conflictsQuery.isFetching}
+            lastUpdated={Math.max(poolsQuery.dataUpdatedAt, assignmentsQuery.dataUpdatedAt, conflictsQuery.dataUpdatedAt)}
+            onQuery={setGlobalSearch}
+            onFilters={setGlobalSearchFilters}
+            onRefresh={refresh}
+            onOpen={openResource}
+            scope="global-search-popout"
+            fullHeight
+          />
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen px-4 py-4 md:px-6">
@@ -1942,6 +2017,11 @@ ${errorMessage(error)}`
                 onFilters={setGlobalSearchFilters}
                 onRefresh={refresh}
                 onOpen={openResource}
+                onPopOut={() => {
+                  const popout = window.open(searchPopoutUrl(globalSearch, globalSearchFilters), "salam-search-results", "popup,width=1440,height=900");
+                  if (popout) popout.focus();
+                  else setNotice({ title: "Pop-out Blocked", detail: "The browser blocked the new window. Allow pop-ups for this site and try again." });
+                }}
               />
             ) : null}
             {view === "reports" ? (
@@ -3574,7 +3654,7 @@ function AssignmentManagement(props: {
               <div className="grid gap-3 rounded-md border bg-muted/20 p-3">
                 <div>
                   <p className="text-sm font-semibold">1. Select IP Range</p>
-                  <p className="text-xs text-muted-foreground">Select an available subnet or enter a start IP and end IP that form one valid CIDR block.</p>
+                  <p className="text-xs text-muted-foreground">Select an available subnet, or enter a start IP and end IP. A range that is not one CIDR block is split into the fewest CIDR blocks, one assignment each.</p>
                 </div>
                 <div className="grid gap-3 md:grid-cols-4">
                   <label className="grid gap-1">
@@ -3843,6 +3923,8 @@ type AssignmentDraftSummary = {
   range: Range | null;
   sourceSubnet: ManagedResource | null;
   error: string;
+  blocks?: Range[];
+  sourceSubnets?: ManagedResource[];
 };
 
 type PartialReassignmentSummary = {
@@ -3869,8 +3951,12 @@ function AssignmentReviewCard({
   onAssign: () => void;
   blockedReason?: string;
 }) {
-  const usable = summary.range ? (summary.range.prefix >= 31 ? summary.range.size : Math.max(0, summary.range.size - 2)) : 0;
-  const remaining = summary.sourceSubnet && summary.range ? Math.max(0, summary.sourceSubnet.totalIps - summary.range.size) : 0;
+  const blocks = summary.blocks && summary.blocks.length > 1 ? summary.blocks : null;
+  const blockUsable = (block: Range) => (block.prefix >= 31 ? block.size : Math.max(0, block.size - 2));
+  const usable = blocks ? blocks.reduce((total, block) => total + blockUsable(block), 0) : summary.range ? blockUsable(summary.range) : 0;
+  const totalSize = blocks ? blocks.reduce((total, block) => total + block.size, 0) : summary.range?.size ?? 0;
+  const sourceTotal = blocks ? (summary.sourceSubnets ?? []).reduce((total, subnet) => total + subnet.totalIps, 0) : summary.sourceSubnet?.totalIps ?? 0;
+  const remaining = (summary.sourceSubnet || blocks) && totalSize ? Math.max(0, sourceTotal - totalSize) : 0;
   const owner = assignmentOwnerLabel(form);
   const service = form.service_id || form.service_description || form.internal_application_name || "-";
   const ready = Boolean(summary.cidr && !summary.error);
@@ -3881,11 +3967,21 @@ function AssignmentReviewCard({
         <p className="text-sm text-muted-foreground">Review the computed allocation before submit.</p>
       </div>
       <div className="grid gap-1 border-b pb-4">
-        <span className="text-xs font-medium uppercase text-muted-foreground">Subnet</span>
-        <span className="text-2xl font-semibold">{summary.cidr || "Select IP range"}</span>
+        <span className="text-xs font-medium uppercase text-muted-foreground">{blocks ? `${blocks.length} CIDR blocks · ${blocks.length} assignments` : "Subnet"}</span>
+        <span className={cn("font-semibold", blocks ? "break-words text-lg" : "text-2xl")}>{summary.cidr || "Select IP range"}</span>
         <span className="text-sm text-muted-foreground">{summary.sourceSubnet?.classification ?? "PUBLIC"}</span>
       </div>
-      <DetailRows rows={[
+      <DetailRows rows={blocks ? [
+        ["Source Subnet", (summary.sourceSubnets ?? []).map((subnet) => subnet.cidr).join(", ") || "-"],
+        ["Assignment Range", `${numberToIp(blocks[0].start)} - ${numberToIp(blocks[blocks.length - 1].end)}`],
+        ["Usable IPs", `${formatHosts(usable)} (network and broadcast of each block excluded)`],
+        ["Remaining Available", formatHosts(remaining)],
+        ["Total IPs", formatHosts(totalSize)],
+        ["Customer", owner || "-"],
+        ["Service", service],
+        ["Operational Status", form.status === "Blocked" ? "Blocked" : "Active"],
+        ["Assignment Date", form.assignment_date || "-"]
+      ] : [
         ["Source Subnet", summary.sourceSubnet?.cidr ?? "-"],
         ["Assignment Range", summary.range ? `${numberToIp(summary.range.start)} - ${numberToIp(summary.range.end)}` : "-"],
         ["Usable Range", summary.range ? `${summary.range.firstUsable} - ${summary.range.lastUsable}` : "-"],
@@ -4924,6 +5020,8 @@ type GlobalSearchPanelProps = {
   onRefresh: () => void;
   onOpen: (resource: ManagedResource) => void;
   scope?: string;
+  onPopOut?: () => void;
+  fullHeight?: boolean;
 };
 
 function GlobalSearch(props: GlobalSearchPanelProps) {
@@ -4945,7 +5043,9 @@ function GlobalSearchPanel({
   onFilters,
   onRefresh,
   onOpen,
-  scope = "global-search"
+  scope = "global-search",
+  onPopOut,
+  fullHeight = false
 }: GlobalSearchPanelProps) {
   const [draftFilter, setDraftFilter] = useState<{ field: SearchFilterField; value: string }>({ field: "administrativeStatus", value: "" });
   const results = filterResources(resources, query, filters).sort((left, right) => left.startNumber - right.startNumber || left.prefix - right.prefix || resourceTypeLabel(left).localeCompare(resourceTypeLabel(right)));
@@ -5023,11 +5123,20 @@ function GlobalSearchPanel({
       </Card>
       <Card>
         <CardHeader>
-          <CardTitle>Search Results</CardTitle>
-          <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <CardTitle>Search Results</CardTitle>
+              <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
+            </div>
+            {onPopOut ? (
+              <Button variant="outline" size="icon" onClick={onPopOut} title="Pop out results" aria-label="Pop out results">
+                <ExternalLink className="h-4 w-4" />
+              </Button>
+            ) : null}
+          </div>
         </CardHeader>
         <CardContent>
-          <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} />
+          <GlobalSearchResultsTable resources={results} onOpen={onOpen} scope={scope} heightClass={fullHeight ? "max-h-[calc(100vh-330px)] min-h-[320px]" : undefined} />
         </CardContent>
       </Card>
     </div>
@@ -5039,16 +5148,18 @@ function GlobalSearchResultsTable({
   onOpen,
   scope,
   actions,
-  empty = "No matching resources."
+  empty = "No matching resources.",
+  heightClass = "max-h-[560px]"
 }: {
   resources: ManagedResource[];
   onOpen: (resource: ManagedResource) => void;
   scope: string;
   actions?: (resource: ManagedResource) => React.ReactNode;
   empty?: string;
+  heightClass?: string;
 }) {
   return (
-    <div className="max-h-[560px] overflow-auto rounded-md border">
+    <div className={cn(heightClass, "overflow-auto rounded-md border")}>
       <Table>
         <TableHeader>
           <TableRow>
@@ -7118,6 +7229,29 @@ function breadcrumbsForView(view: ViewKey, resource: ManagedResource | null): Ar
   ];
 }
 
+const SEARCH_POPOUT_OPEN_MESSAGE = "salam-search-popout-open-resource";
+
+// A separate window with only the Search Results; it starts from the current search and filters.
+function searchPopoutUrl(query: string, filters: SearchFilterCriterion[]) {
+  const params = new URLSearchParams({ popout: "search" });
+  if (query.trim()) params.set("q", query);
+  if (filters.length) params.set("filters", JSON.stringify(filters.map(({ field, value }) => ({ field, value }))));
+  return `${viewRoutes.search}?${params.toString()}`;
+}
+
+function parseSearchFiltersParam(value: string | null): SearchFilterCriterion[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item) => item && SEARCH_FILTER_FIELDS.some((field) => field.value === item.field) && typeof item.value === "string")
+      .map((item) => ({ id: createSearchFilterId(), field: item.field as SearchFilterField, value: item.value }));
+  } catch {
+    return [];
+  }
+}
+
 function viewFromPath(pathname: string): ViewKey {
   const route = pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
   return routeAliases[route] ?? "executive";
@@ -7461,7 +7595,7 @@ function normalizeAssignmentPayload(form: AssignmentPayload) {
   };
 }
 
-function buildAssignmentPayload(form: AssignmentPayload, poolDraft: PoolAssignmentDraft, resources: ManagedResource[]) {
+function buildAssignmentPayloads(form: AssignmentPayload, poolDraft: PoolAssignmentDraft, resources: ManagedResource[]): AssignmentPayload[] {
   const normalizedForm = normalizeAssignmentPayload(form);
   if (!form.assignment_date) {
     throw new Error("Assignment date is required.");
@@ -7472,11 +7606,12 @@ function buildAssignmentPayload(form: AssignmentPayload, poolDraft: PoolAssignme
   if ((normalizedForm.assignment_target_type === "internal" || normalizedForm.assignment_status_id === 2) && !normalizedForm.service_description.trim()) {
     throw new Error("serviceDescription is mandatory when assignmentStatusId = 2 (Internal).");
   }
-  const cidr = assignmentSelectionCidr(normalizedForm, poolDraft, resources);
-  if (!cidr.trim()) {
+  const cidrs = assignmentSelectionCidrs(normalizedForm, poolDraft, resources);
+  if (!cidrs.length) {
     throw new Error("CIDR is required.");
   }
-  return { ...normalizedForm, cidr, assignment_name: normalizedForm.assignment_name || `${normalizedForm.customer_name} ${cidr}` };
+  // One assignment per CIDR block, all with the same owner details.
+  return cidrs.map((cidr) => ({ ...normalizedForm, cidr, assignment_name: normalizedForm.assignment_name || `${normalizedForm.customer_name} ${cidr}` }));
 }
 
 function assignmentResultDetail(status: "Success" | "Failed", assignment: Assignment) {
@@ -7622,7 +7757,14 @@ function partialReassignmentDraftSummary(assignment: Assignment | null, requeste
 
 function assignmentDraftSummary(form: AssignmentPayload, poolDraft: PoolAssignmentDraft, resources: ManagedResource[]): AssignmentDraftSummary {
   try {
-    const cidr = assignmentSelectionCidr(form, poolDraft, resources);
+    const cidrs = assignmentSelectionCidrs(form, poolDraft, resources);
+    if (cidrs.length > 1) {
+      const blocks = cidrs.map((item) => parseCidr(item));
+      const available = presentationResources(resources).filter((resource) => resource.administrativeStatus === "AVAILABLE" && resource.type === "Subnet");
+      const sourceSubnets = available.filter((resource) => blocks.some((block) => contains(toRange(resource.cidr), block)));
+      return { cidr: cidrs.join(", "), range: null, sourceSubnet: sourceSubnets[0] ?? null, error: "", blocks, sourceSubnets };
+    }
+    const cidr = cidrs[0] ?? "";
     const range = cidr ? parseCidr(cidr) : null;
     const sourceSubnet = range
       ? presentationResources(resources)
@@ -7639,9 +7781,18 @@ function visibleAssignmentError(error: string) {
   return error && !error.startsWith("Subnet prefix must be larger than /");
 }
 
+// Every CIDR block of the selection (several only for a start/end range that is not one block).
+function assignmentSelectionCidrs(form: AssignmentPayload, poolDraft: PoolAssignmentDraft, resources: ManagedResource[]) {
+  if (poolDraft.selectionMode === "range") {
+    return cidrsFromRangeDraft(poolDraft, resources);
+  }
+  const cidr = assignmentSelectionCidr(form, poolDraft, resources);
+  return cidr ? [cidr] : [];
+}
+
 function assignmentSelectionCidr(form: AssignmentPayload, poolDraft: PoolAssignmentDraft, resources: ManagedResource[]) {
   if (poolDraft.selectionMode === "range") {
-    return cidrFromRangeDraft(poolDraft, resources);
+    return cidrsFromRangeDraft(poolDraft, resources).join(", ");
   }
   if (poolDraft.parentPoolId) {
     const pool = resources.find((resource) => resource.id === poolDraft.parentPoolId && resource.type === "Subnet" && resource.administrativeStatus === "AVAILABLE");
@@ -7653,7 +7804,11 @@ function assignmentSelectionCidr(form: AssignmentPayload, poolDraft: PoolAssignm
   return form.cidr.trim();
 }
 
-function cidrFromRangeDraft(poolDraft: PoolAssignmentDraft, resources: ManagedResource[]) {
+const MAX_RANGE_BLOCKS = 64;
+
+// A start/end range that is not one CIDR block (e.g. 80.240.64.0 - 80.240.68.255) becomes the fewest
+// CIDR blocks covering it exactly (80.240.64.0/22 + 80.240.68.0/24); each block is one assignment.
+function cidrsFromRangeDraft(poolDraft: PoolAssignmentDraft, resources: ManagedResource[]) {
   if (!poolDraft.startIp.trim() || !poolDraft.endIp.trim()) {
     throw new Error("Start IP and end IP are required.");
   }
@@ -7663,16 +7818,19 @@ function cidrFromRangeDraft(poolDraft: PoolAssignmentDraft, resources: ManagedRe
     throw new Error("Start IP must be before end IP.");
   }
   const blocks = rangeToCidrs(start, end);
-  if (blocks.length !== 1 || blocks[0].start !== start || blocks[0].end !== end) {
-    throw new Error("Start IP and end IP must form one CIDR block. Use a power-of-two aligned range.");
+  if (blocks.length > MAX_RANGE_BLOCKS) {
+    throw new Error(`The range splits into ${blocks.length} CIDR blocks; at most ${MAX_RANGE_BLOCKS} can be assigned at once.`);
   }
-  const containingSubnet = presentationResources(resources)
-    .filter((resource) => resource.administrativeStatus === "AVAILABLE" && resource.type === "Subnet")
-    .find((resource) => contains(toRange(resource.cidr), blocks[0]));
-  if (!containingSubnet) {
-    throw new Error("Selected range is not inside an available subnet.");
+  const available = presentationResources(resources).filter((resource) => resource.administrativeStatus === "AVAILABLE" && resource.type === "Subnet");
+  const outside = blocks.filter((block) => !available.some((resource) => contains(toRange(resource.cidr), block)));
+  if (outside.length) {
+    throw new Error(
+      blocks.length === 1
+        ? "Selected range is not inside an available subnet."
+        : `Not inside an available subnet: ${outside.map((block) => block.cidr).join(", ")}.`
+    );
   }
-  return blocks[0].cidr;
+  return blocks.map((block) => block.cidr);
 }
 
 function cidrFromPoolDraft(poolDraft: PoolAssignmentDraft, pool: ManagedResource) {

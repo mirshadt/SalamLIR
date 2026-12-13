@@ -146,6 +146,8 @@ Assignment Management supports:
 - Creating the assignment
 - Suspending, resuming, refreshing BSS, or releasing existing assignments
 
+Selecting by **start and end IP** accepts any range inside available subnets. A range that is not one CIDR block is split into the fewest CIDR blocks that cover it exactly, and one assignment is created per block with the same details: for example 80.240.64.0 - 80.240.68.255 (1,280 IPs) becomes 80.240.64.0/22 and 80.240.68.0/24. The Assignment Summary lists the blocks, total and usable IPs. Blocks are created in order; if one fails, the ones already created are listed and the rest are not created. At most 64 blocks per range.
+
 Individual customer details ask for **accessTechnology** and **regionId** (a CST region list), the two attributes CST receives for an Individual record; Create Assignment stays disabled until both are chosen. Switching the target from Business to Individual or Internal clears the pending-BSS placeholders (customer, region, service description and so on) instead of carrying them over.
 
 ### 8.2.1 Loading New IP Assignments in Bulk
@@ -208,6 +210,10 @@ Deletions from before the table existed are rebuilt from the audit trail at star
 | Not held in CST / Outside managed pools | Nothing to restore. |
 
 **Restore CST-held blocks** (API: `POST /reports/deleted-assignments/restore?dry_run=true|false`) first shows a preview, then on confirmation re-creates every "Can be restored" subnet locally as an unassigned free block with the same resource UUID and Transaction ID as the CST record. Bigger free blocks that swallowed it are split around it. It also fills the Transaction ID of older report rows. CST is not called. Restored subnets that CST still shows as assigned get their UpdateLIR to Unassigned from Create Migration Job. Running it again changes nothing.
+
+### 8.2.4 Global Search Pop-out
+
+In **Global Search**, the pop-out icon (tooltip "Pop out results") on the Search Results card opens the results in a separate browser window, starting with the current search text and filters. The window has its own search box, filters, Refresh and Export CSV, and a taller results table. Selecting a CIDR there opens its Resource Summary in the main window; if the main window was closed, the pop-out continues as the full app. If the browser blocks the window, allow pop-ups for the site.
 
 ### 8.3 Administration
 
