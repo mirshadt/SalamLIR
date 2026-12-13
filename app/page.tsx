@@ -364,6 +364,14 @@ const BULK_RELEASE_ASSIGNMENT_TEMPLATE = [
   "87.101.152.0/30,,Example Customer,SVC-1,Migration cleanup"
 ].join("\n");
 
+// Bulk update: cidr (or assignmentId) identifies the assignment; a filled cell changes that field, an empty
+// cell keeps it. Any editable field may be a column (camelCase or snake_case).
+const BULK_UPDATE_ASSIGNMENT_TEMPLATE = [
+  "cidr,assignmentId,customerName,organizationName,organizationId,customerTypeId,regionId,cityId,fullName,mobileNumber,idNumber,email,serviceId,serviceDescription,accessTechnologyId,assignmentDate,notes",
+  "87.101.152.0/30,,Example Customer Renamed,,,,,,New Contact Name,966500000000,,contact@example.com,,,,,Contact updated",
+  "87.101.152.4/30,,,,,,14,1,,,,,SVC-2,,,2026-11-21,"
+].join("\n");
+
 const BULK_SUBNET_TEMPLATE = [
   "cidr,StartIP,EndIP,Total,name,region,maintainer,description",
   "5.42.226.0/24,,,,Orbit unassigned subnet,Riyadh,ORBIT-MNT,Unassigned subnet owned by Orbit maintainer",
@@ -974,6 +982,8 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [bulkAssignmentFileName, setBulkAssignmentFileName] = useState("");
   const [bulkReleaseCsv, setBulkReleaseCsv] = useState("");
   const [bulkReleaseFileName, setBulkReleaseFileName] = useState("");
+  const [bulkUpdateCsv, setBulkUpdateCsv] = useState("");
+  const [bulkUpdateFileName, setBulkUpdateFileName] = useState("");
   const [newUser, setNewUser] = useState({ username: "", password: "", role: "operator" as User["role"] });
   const [passwordReset, setPasswordReset] = useState({ userId: "", password: "" });
   const [confirm, setConfirm] = useState<{ title: string; detail: string; action: () => void; destructive?: boolean } | null>(null);
@@ -2014,6 +2024,19 @@ ${errorMessage(error)}`
                   }
                   const { data } = await api.post<BulkBatch>("/assignments/bulk-release", { csv_text: bulkReleaseCsv, file_name: bulkReleaseFileName, dry_run: dryRun }, { timeout: 15 * 60 * 1000 });
                   setNotice({ title: dryRun ? "Bulk release preview started" : "Bulk release started", detail: `${data.id} is processing ${data.total_rows} rows${dryRun ? " without changing data" : ""}. Open Details in Bulk Transaction History for per-row results.` });
+                  void bulkBatchesQuery.refetch();
+                })}
+                updateCsv={bulkUpdateCsv}
+                updateFileName={bulkUpdateFileName}
+                onUpdateCsv={setBulkUpdateCsv}
+                onUpdateFileName={setBulkUpdateFileName}
+                onUpdateAssignments={(dryRun) => run(async () => {
+                  const rows = bulkUpdateCsv.split(/\r?\n/).filter(Boolean).length - 1;
+                  if (!dryRun && !window.confirm(`Update ${rows} assignment(s)? Filled cells replace the current values; empty cells keep them. Records held in CST are then listed in Create Migration Job as UpdateLIR. Run Preview first if you have not.`)) {
+                    return;
+                  }
+                  const { data } = await api.post<BulkBatch>("/assignments/bulk-update", { csv_text: bulkUpdateCsv, file_name: bulkUpdateFileName, dry_run: dryRun }, { timeout: 15 * 60 * 1000 });
+                  setNotice({ title: dryRun ? "Bulk update preview started" : "Bulk update started", detail: `${data.id} is processing ${data.total_rows} rows${dryRun ? " without changing data" : ""}. Open Details in Bulk Transaction History for per-row results.` });
                   void bulkBatchesQuery.refetch();
                 })}
               />
@@ -4607,6 +4630,11 @@ function BulkOperations(props: {
   onReleaseFileName: (value: string) => void;
   onReleaseAssignments: (dryRun: boolean) => void;
   onResubmitFailed: (batch: BulkBatch) => void;
+  updateCsv: string;
+  updateFileName: string;
+  onUpdateCsv: (value: string) => void;
+  onUpdateFileName: (value: string) => void;
+  onUpdateAssignments: (dryRun: boolean) => void;
 }) {
   function loadCsv(file: File | undefined, onLoad: (value: string) => void, onFileName: (value: string) => void, normalize?: (value: string) => string) {
     if (!file) {
@@ -4764,6 +4792,49 @@ function BulkOperations(props: {
             </div>
           </CardContent>
         </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Bulk Update: Assignments</CardTitle>
+            <CardDescription>Change the data of existing assignments (never the subnet). Saved locally like Edit Assignment: records held in CST are listed in Create Migration Job as UpdateLIR, waiting CST jobs send the new data when pushed, and RIPE objects whose name changes are listed in the RIPE Sync Worklist.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-3">
+            <input
+              className="block w-full rounded-md border bg-muted/40 px-3 py-2 text-sm"
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(event) => loadCsv(event.target.files?.[0], props.onUpdateCsv, props.onUpdateFileName)}
+            />
+            <p className="text-sm text-muted-foreground">
+              {props.updateCsv ? `${props.updateCsv.split(/\r?\n/).filter(Boolean).length - 1} data rows loaded${props.updateFileName ? ` from ${props.updateFileName}` : ""}` : "No file loaded"}
+            </p>
+            <div className="rounded-md border bg-muted/20 p-3">
+              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                <div>
+                  <p className="text-sm font-semibold">Update template</p>
+                  <p className="text-xs text-muted-foreground">cidr identifies the assignment (assignmentId when a CIDR has more than one). Every other column is a field to change: a filled cell replaces the value, an empty cell keeps it. Keep only the columns you need. The subnet, assignment type, status and sync columns cannot be updated. In Excel, format IDs and phone numbers as Text.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" onClick={() => { props.onUpdateCsv(BULK_UPDATE_ASSIGNMENT_TEMPLATE); props.onUpdateFileName("bulk-update-assignment-template.csv"); }}>
+                    Load Template
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => downloadBlob(`bulk-update-assignment-template-${today()}.csv`, "text/csv;charset=utf-8", BULK_UPDATE_ASSIGNMENT_TEMPLATE)}>
+                    <FileDown className="h-4 w-4" />
+                    Download Template
+                  </Button>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" className="w-fit" onClick={() => props.onUpdateAssignments(true)} disabled={!props.updateCsv.trim()}>
+                Preview (Dry Run)
+              </Button>
+              <Button className="w-fit" onClick={() => props.onUpdateAssignments(false)} disabled={!props.updateCsv.trim()}>
+                <Upload className="h-4 w-4" />
+                Update Assignments
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       </div>
       <Card>
         <CardHeader>
@@ -4912,6 +4983,12 @@ function bulkOperationLabel(value: string) {
   }
   if (value === "ASSIGNMENT_RELEASE_PREVIEW") {
     return "Assignment Release (Preview)";
+  }
+  if (value === "ASSIGNMENT_UPDATE") {
+    return "Assignment Update";
+  }
+  if (value === "ASSIGNMENT_UPDATE_PREVIEW") {
+    return "Assignment Update (Preview)";
   }
   return value;
 }

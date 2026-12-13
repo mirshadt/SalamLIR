@@ -512,7 +512,7 @@ class BulkBatch(BaseModel):
     resubmittable_rows: int = 0  # computed: failed rows that can be resubmitted (the file is stored)
 
 
-BULK_RESUBMITTABLE_OPERATIONS = {"ASSIGNMENT_IMPORT", "POOL_IMPORT", "ASSIGNMENT_RELEASE"}
+BULK_RESUBMITTABLE_OPERATIONS = {"ASSIGNMENT_IMPORT", "POOL_IMPORT", "ASSIGNMENT_RELEASE", "ASSIGNMENT_UPDATE"}
 
 
 class RipeConfigUpdate(BaseModel):
@@ -10831,6 +10831,10 @@ def run_bulk_batch(batch_id: str, operation_type: str, csv_text: str, allocated_
                 result = process_assignment_release_bulk(csv_text)
             elif operation_type == "ASSIGNMENT_RELEASE_PREVIEW":
                 result = process_assignment_release_bulk(csv_text, dry_run=True)
+            elif operation_type == "ASSIGNMENT_UPDATE":
+                result = process_assignment_update_bulk(csv_text)
+            elif operation_type == "ASSIGNMENT_UPDATE_PREVIEW":
+                result = process_assignment_update_bulk(csv_text, dry_run=True)
             else:
                 raise ValueError(f"Unsupported bulk operation type: {operation_type}")
         complete_bulk_batch(batch_id, result, started)
@@ -12613,6 +12617,99 @@ def process_assignment_release_bulk(csv_text: object, dry_run: bool = False) -> 
             )
         )
     return BulkImportResult(imported=deleted, blocked=len(errors), errors=errors, output_rows=output_rows)
+
+
+# Bulk update: one row per assignment, keyed by cidr (or assignmentId). Every other column is a field to
+# change; an empty cell leaves the field as it is. Saved like Edit Assignment (local only; CST via Create
+# Migration Job / waiting jobs, RIPE via the RIPE Sync Worklist).
+BULK_UPDATE_KEY_COLUMNS = {"cidr", "assignmentid", "assignment_id", "id"}
+
+
+def bulk_update_field_map() -> dict[str, str]:
+    return {field.replace("_", "").lower(): field for field in ASSIGNMENT_EDITABLE_FIELDS}
+
+
+def bulk_update_target(connection: sqlite3.Connection, row: dict[str, str]) -> Assignment:
+    assignment_id = csv_value(row, "assignmentId", "assignment_id", "id")
+    if assignment_id:
+        found = connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Assignment {assignment_id} not found")
+        return assignment_from_row(found)
+    cidr_text = csv_value(row, "cidr")
+    if not cidr_text:
+        raise HTTPException(status_code=400, detail="cidr (or assignmentId) is required")
+    network = str(normalize_network(cidr_text))
+    matches = [assignment for assignment in (assignment_from_row(item) for item in connection.execute("SELECT * FROM assignments WHERE cidr = ?", (network,)).fetchall()) if assignment_active_for_conflict(assignment)]
+    if not matches:
+        raise HTTPException(status_code=404, detail=f"No active assignment for {network}")
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail=f"{network} has {len(matches)} active assignments ({', '.join(item.customer_name for item in matches)}); use assignmentId")
+    return matches[0]
+
+
+def process_assignment_update_bulk(csv_text: object, dry_run: bool = False) -> BulkImportResult:
+    updated = 0
+    errors: list[str] = []
+    output_rows: list[BulkOutputRow] = []
+    seen: set[str] = set()
+    field_map = bulk_update_field_map()
+    for index, row in enumerate(csv_rows(csv_text), start=2):
+        cidr_text = csv_value(row, "cidr")
+        try:
+            if csv_value(row, "_extra_columns"):
+                raise HTTPException(status_code=400, detail="Row has more values than the CSV header; quote fields that contain commas")
+            unknown = [key for key in row if key.lower() not in BULK_UPDATE_KEY_COLUMNS and key.replace("_", "").replace(" ", "").lower() not in field_map]
+            if unknown:
+                raise HTTPException(status_code=400, detail=f"These columns cannot be updated: {', '.join(unknown)}")
+            changes = {
+                field_map[key.replace("_", "").replace(" ", "").lower()]: value
+                for key, value in row.items()
+                if key.lower() not in BULK_UPDATE_KEY_COLUMNS and str(value or "").strip()
+            }
+            with connect() as connection:
+                assignment = bulk_update_target(connection, row)
+            if assignment.id in seen:
+                raise HTTPException(status_code=409, detail=f"{assignment.cidr} is listed more than once in this file")
+            seen.add(assignment.id)
+            if not changes:
+                status, message, changed = "UNCHANGED", "No values to update in this row", []
+            elif dry_run:
+                differing = sorted(field for field, value in changes.items() if value.strip() != str(getattr(assignment, field, "") or ""))
+                if "assignment_date" in changes and cst_parse_date(changes["assignment_date"]) is None:
+                    raise HTTPException(status_code=400, detail=f"assignmentDate is not a date: {changes['assignment_date']}")
+                status = "WOULD_UPDATE" if differing else "UNCHANGED"
+                message = f"Would change: {', '.join(differing)}" if differing else "Values already match"
+                changed = differing
+            else:
+                result = edit_assignment(assignment.id, AssignmentEdit(changes=changes))
+                changed = result.changed_fields
+                status = "UPDATED" if changed else "UNCHANGED"
+                message = f"Changed: {', '.join(changed)}. CST: {result.cst}. RIPE: {result.ripe}" if changed else "Values already match"
+            if changed:
+                updated += 1
+            output_rows.append(BulkOutputRow(
+                inputRowNumber=index, processingStatus=status, processingMessage=message, generatedCidr=assignment.cidr,
+                generatedSize=assignment.size, status=assignment.status, assignmentDate=assignment.assignment_date,
+                customerName=changes.get("customer_name") or assignment.customer_name, assignmentType=assignment.assignment_target_type,
+                cstValidationStatus="UPDATED" if status == "UPDATED" else "NOT_EVALUATED",
+            ))
+        except (HTTPException, ValueError, sqlite3.Error) as exc:
+            detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+            errors.append(f"row {index}{' ' + cidr_text if cidr_text else ''}: {detail}")
+            output_rows.append(BulkOutputRow(
+                inputRowNumber=index, processingStatus="FAILED", processingMessage=detail, generatedCidr=cidr_text,
+                cstValidationStatus="REJECTED", cstValidationErrors=detail,
+            ))
+    return BulkImportResult(imported=updated, blocked=len(errors), errors=errors, output_rows=output_rows)
+
+
+@app.post("/assignments/bulk-update", response_model=BulkBatch, status_code=202)
+def bulk_update_assignments(payload: BulkCsvRequest, background_tasks: BackgroundTasks) -> BulkBatch:
+    operation_type = "ASSIGNMENT_UPDATE_PREVIEW" if payload.dry_run else "ASSIGNMENT_UPDATE"
+    batch = create_bulk_batch(operation_type, payload)
+    background_tasks.add_task(run_bulk_batch, batch.id, batch.operation_type, payload.csv_text)
+    return batch
 
 
 @app.post("/assignments/bulk-release", response_model=BulkBatch, status_code=202)
