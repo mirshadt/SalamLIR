@@ -374,6 +374,9 @@ class StatusUpdate(BaseModel):
 class AssignmentEdit(BaseModel):
     """Changed assignment fields only (field name -> new value). The subnet itself cannot change."""
     changes: dict[str, str]
+    # When the change does not alter what CST receives (e.g. notes, order number, approvals), do not list
+    # an UpdateLIR in Create Migration Job.
+    skip_cst_if_unchanged: bool = False
 
 
 class AssignmentEditResult(BaseModel):
@@ -465,6 +468,7 @@ class BulkCsvRequest(BaseModel):
     allocated_pool: bool = False
     allow_conflicts: bool = False
     dry_run: bool = False
+    skip_cst_if_unchanged: bool = True  # bulk update: no UpdateLIR when what CST receives does not change
 
 
 class BulkOutputRow(BaseModel):
@@ -512,7 +516,7 @@ class BulkBatch(BaseModel):
     resubmittable_rows: int = 0  # computed: failed rows that can be resubmitted (the file is stored)
 
 
-BULK_RESUBMITTABLE_OPERATIONS = {"ASSIGNMENT_IMPORT", "POOL_IMPORT", "ASSIGNMENT_RELEASE"}
+BULK_RESUBMITTABLE_OPERATIONS = {"ASSIGNMENT_IMPORT", "POOL_IMPORT", "ASSIGNMENT_RELEASE", "ASSIGNMENT_UPDATE"}
 
 
 class RipeConfigUpdate(BaseModel):
@@ -10763,7 +10767,7 @@ def create_bulk_batch(operation_type: str, payload: BulkCsvRequest, parent_batch
         data = batch.model_dump(exclude={"resubmittable_rows"})
         # The file and its options are kept so failed rows can be resubmitted without a new file.
         data["csv_text"] = csv_text_value(payload.csv_text)
-        data["options_json"] = json.dumps({"allocated_pool": payload.allocated_pool, "allow_conflicts": payload.allow_conflicts})
+        data["options_json"] = json.dumps({"allocated_pool": payload.allocated_pool, "allow_conflicts": payload.allow_conflicts, "skip_cst_if_unchanged": payload.skip_cst_if_unchanged})
         columns = list(data.keys())
         connection.execute(
             f"INSERT INTO bulk_batches ({', '.join(columns)}) VALUES ({', '.join(f':{column}' for column in columns)})",
@@ -10819,7 +10823,7 @@ def fail_bulk_batch(batch_id: str, error: Exception, started: float) -> None:
         record_audit(connection, "Bulk Transaction Failed", "bulk_batch", batch_id, "", str(error))
 
 
-def run_bulk_batch(batch_id: str, operation_type: str, csv_text: str, allocated_pool: bool = False, allow_conflicts: bool = False) -> None:
+def run_bulk_batch(batch_id: str, operation_type: str, csv_text: str, allocated_pool: bool = False, allow_conflicts: bool = False, skip_cst_if_unchanged: bool = True) -> None:
     started = time.perf_counter()
     try:
         with DB_WRITE_LOCK:
@@ -10831,6 +10835,10 @@ def run_bulk_batch(batch_id: str, operation_type: str, csv_text: str, allocated_
                 result = process_assignment_release_bulk(csv_text)
             elif operation_type == "ASSIGNMENT_RELEASE_PREVIEW":
                 result = process_assignment_release_bulk(csv_text, dry_run=True)
+            elif operation_type == "ASSIGNMENT_UPDATE":
+                result = process_assignment_update_bulk(csv_text, skip_cst_if_unchanged=skip_cst_if_unchanged)
+            elif operation_type == "ASSIGNMENT_UPDATE_PREVIEW":
+                result = process_assignment_update_bulk(csv_text, dry_run=True, skip_cst_if_unchanged=skip_cst_if_unchanged)
             else:
                 raise ValueError(f"Unsupported bulk operation type: {operation_type}")
         complete_bulk_batch(batch_id, result, started)
@@ -12232,11 +12240,12 @@ def resubmit_failed_bulk_rows(batch_id: str, background_tasks: BackgroundTasks) 
         file_name=f"{base_name} (failed rows of {batch.id})",
         allocated_pool=bool(options.get("allocated_pool")),
         allow_conflicts=bool(options.get("allow_conflicts")),
+        skip_cst_if_unchanged=bool(options.get("skip_cst_if_unchanged", True)),
     )
     new_batch = create_bulk_batch(batch.operation_type, payload, parent_batch_id=batch.id)
     with connect() as connection:
         record_audit(connection, "Bulk Failed Rows Resubmitted", "bulk_batch", new_batch.id, batch.id, json.dumps({"rows": len(selected), "from": batch.id}))
-    background_tasks.add_task(run_bulk_batch, new_batch.id, new_batch.operation_type, payload.csv_text, payload.allocated_pool, payload.allow_conflicts)
+    background_tasks.add_task(run_bulk_batch, new_batch.id, new_batch.operation_type, payload.csv_text, payload.allocated_pool, payload.allow_conflicts, payload.skip_cst_if_unchanged)
     return new_batch
 
 
@@ -12272,6 +12281,30 @@ ASSIGNMENT_EDITABLE_FIELDS = {
 }
 
 
+CST_EDIT_IGNORED_KEYS = {"updateDate", "transactionId"}
+
+
+def cst_edit_fingerprint(resource: ResourceRecord | None) -> str:
+    """What an UpdateLIR of this subnet would carry, without the always-changing update date."""
+    if resource is None:
+        return ""
+    record = cst_payload_record(cst_payload_for_resource(resource, "UPDATE", "edit-check", ""))
+    return json.dumps({key: value for key, value in record.items() if key not in CST_EDIT_IGNORED_KEYS}, sort_keys=True, default=str)
+
+
+def assignment_edit_cst_preview(assignment: Assignment, changes: dict[str, str], skip_cst_if_unchanged: bool) -> str:
+    """For a dry run: does the change alter what CST receives?"""
+    with connect() as connection:
+        resource = find_resource_by_source(connection, "assignment", assignment.id)
+        if resource is None or not resource_requires_cst(resource):
+            return "CST: not applicable"
+        after = resource_record_for_assignment(assignment.model_copy(update=changes), resource, connection)
+        impacted = cst_edit_fingerprint(resource) != cst_edit_fingerprint(after)
+    if impacted:
+        return "CST: data changes, UpdateLIR would be listed"
+    return "CST: no CST data changes, UpdateLIR skipped" if skip_cst_if_unchanged else "CST: no CST data changes, UpdateLIR listed anyway (skip option off)"
+
+
 @app.patch("/assignments/{assignment_id}", response_model=AssignmentEditResult)
 def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEditResult:
     """Edit an assignment's data (never its subnet). Saved locally only: CST and RIPE follow their normal
@@ -12294,6 +12327,7 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
         resource = assert_resource_can_change(connection, "assignment", assignment_id)
         if resource is not None and connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status = 'RUNNING' LIMIT 1", (resource.resource_uuid,)).fetchone():
             raise HTTPException(status_code=409, detail=f"A CST job for {before.cidr} is running; edit it when it has finished")
+        cst_before = cst_edit_fingerprint(resource)
         set_sql = ", ".join(f"{field} = :{field}" for field in changes)
         connection.execute(f"UPDATE assignments SET {set_sql} WHERE id = :assignment_id", {**changes, "assignment_id": assignment_id})
         after = assignment_from_row(connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone())
@@ -12319,7 +12353,10 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
         # its payload from the saved data when pushed; a record CST holds is listed in Create Migration Job
         # as an UpdateLIR; one CST has not received yet is sent from there as a SendLIR with the new data.
         cst_note = "not applicable"
-        if resource_requires_cst(resource) and not cst_resource_deleted_from_cst(connection, resource):
+        cst_unchanged = cst_before == cst_edit_fingerprint(resource)
+        if resource_requires_cst(resource) and cst_unchanged and payload.skip_cst_if_unchanged:
+            cst_note = "no CST data changed; CST update skipped"
+        elif resource_requires_cst(resource) and not cst_resource_deleted_from_cst(connection, resource):
             connection.execute(
                 "INSERT INTO cst_update_requests (resource_uuid, requested_at, reason) VALUES (?, ?, ?) "
                 "ON CONFLICT(resource_uuid) DO UPDATE SET requested_at = excluded.requested_at, reason = excluded.reason",
@@ -12613,6 +12650,101 @@ def process_assignment_release_bulk(csv_text: object, dry_run: bool = False) -> 
             )
         )
     return BulkImportResult(imported=deleted, blocked=len(errors), errors=errors, output_rows=output_rows)
+
+
+# Bulk update: one row per assignment, keyed by cidr (or assignmentId). Every other column is a field to
+# change; an empty cell leaves the field as it is. Saved like Edit Assignment (local only; CST via Create
+# Migration Job / waiting jobs, RIPE via the RIPE Sync Worklist).
+BULK_UPDATE_KEY_COLUMNS = {"cidr", "assignmentid", "assignment_id", "id"}
+
+
+def bulk_update_field_map() -> dict[str, str]:
+    return {field.replace("_", "").lower(): field for field in ASSIGNMENT_EDITABLE_FIELDS}
+
+
+def bulk_update_target(connection: sqlite3.Connection, row: dict[str, str]) -> Assignment:
+    assignment_id = csv_value(row, "assignmentId", "assignment_id", "id")
+    if assignment_id:
+        found = connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"Assignment {assignment_id} not found")
+        return assignment_from_row(found)
+    cidr_text = csv_value(row, "cidr")
+    if not cidr_text:
+        raise HTTPException(status_code=400, detail="cidr (or assignmentId) is required")
+    network = str(normalize_network(cidr_text))
+    matches = [assignment for assignment in (assignment_from_row(item) for item in connection.execute("SELECT * FROM assignments WHERE cidr = ?", (network,)).fetchall()) if assignment_active_for_conflict(assignment)]
+    if not matches:
+        raise HTTPException(status_code=404, detail=f"No active assignment for {network}")
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail=f"{network} has {len(matches)} active assignments ({', '.join(item.customer_name for item in matches)}); use assignmentId")
+    return matches[0]
+
+
+def process_assignment_update_bulk(csv_text: object, dry_run: bool = False, skip_cst_if_unchanged: bool = True) -> BulkImportResult:
+    updated = 0
+    errors: list[str] = []
+    output_rows: list[BulkOutputRow] = []
+    seen: set[str] = set()
+    field_map = bulk_update_field_map()
+    for index, row in enumerate(csv_rows(csv_text), start=2):
+        cidr_text = csv_value(row, "cidr")
+        try:
+            if csv_value(row, "_extra_columns"):
+                raise HTTPException(status_code=400, detail="Row has more values than the CSV header; quote fields that contain commas")
+            unknown = [key for key in row if key.lower() not in BULK_UPDATE_KEY_COLUMNS and key.replace("_", "").replace(" ", "").lower() not in field_map]
+            if unknown:
+                raise HTTPException(status_code=400, detail=f"These columns cannot be updated: {', '.join(unknown)}")
+            changes = {
+                field_map[key.replace("_", "").replace(" ", "").lower()]: value
+                for key, value in row.items()
+                if key.lower() not in BULK_UPDATE_KEY_COLUMNS and str(value or "").strip()
+            }
+            with connect() as connection:
+                assignment = bulk_update_target(connection, row)
+            if assignment.id in seen:
+                raise HTTPException(status_code=409, detail=f"{assignment.cidr} is listed more than once in this file")
+            seen.add(assignment.id)
+            if not changes:
+                status, message, changed = "UNCHANGED", "No values to update in this row", []
+            elif dry_run:
+                differing = sorted(field for field, value in changes.items() if value.strip() != str(getattr(assignment, field, "") or ""))
+                if "assignment_date" in changes and cst_parse_date(changes["assignment_date"]) is None:
+                    raise HTTPException(status_code=400, detail=f"assignmentDate is not a date: {changes['assignment_date']}")
+                status = "WOULD_UPDATE" if differing else "UNCHANGED"
+                message = f"Would change: {', '.join(differing)}" if differing else "Values already match"
+                if differing:
+                    message += "; " + assignment_edit_cst_preview(assignment, {field: changes[field] for field in differing}, skip_cst_if_unchanged)
+                changed = differing
+            else:
+                result = edit_assignment(assignment.id, AssignmentEdit(changes=changes, skip_cst_if_unchanged=skip_cst_if_unchanged))
+                changed = result.changed_fields
+                status = "UPDATED" if changed else "UNCHANGED"
+                message = f"Changed: {', '.join(changed)}. CST: {result.cst}. RIPE: {result.ripe}" if changed else "Values already match"
+            if changed:
+                updated += 1
+            output_rows.append(BulkOutputRow(
+                inputRowNumber=index, processingStatus=status, processingMessage=message, generatedCidr=assignment.cidr,
+                generatedSize=assignment.size, status=assignment.status, assignmentDate=assignment.assignment_date,
+                customerName=changes.get("customer_name") or assignment.customer_name, assignmentType=assignment.assignment_target_type,
+                cstValidationStatus="UPDATED" if status == "UPDATED" else "NOT_EVALUATED",
+            ))
+        except (HTTPException, ValueError, sqlite3.Error) as exc:
+            detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+            errors.append(f"row {index}{' ' + cidr_text if cidr_text else ''}: {detail}")
+            output_rows.append(BulkOutputRow(
+                inputRowNumber=index, processingStatus="FAILED", processingMessage=detail, generatedCidr=cidr_text,
+                cstValidationStatus="REJECTED", cstValidationErrors=detail,
+            ))
+    return BulkImportResult(imported=updated, blocked=len(errors), errors=errors, output_rows=output_rows)
+
+
+@app.post("/assignments/bulk-update", response_model=BulkBatch, status_code=202)
+def bulk_update_assignments(payload: BulkCsvRequest, background_tasks: BackgroundTasks) -> BulkBatch:
+    operation_type = "ASSIGNMENT_UPDATE_PREVIEW" if payload.dry_run else "ASSIGNMENT_UPDATE"
+    batch = create_bulk_batch(operation_type, payload)
+    background_tasks.add_task(run_bulk_batch, batch.id, batch.operation_type, payload.csv_text, False, False, payload.skip_cst_if_unchanged)
+    return batch
 
 
 @app.post("/assignments/bulk-release", response_model=BulkBatch, status_code=202)

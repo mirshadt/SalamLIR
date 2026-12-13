@@ -1358,8 +1358,8 @@ export type AssignmentEditResult = {
 };
 
 // Edit an assignment's data (never its subnet); CST and RIPE updates follow from the backend.
-export async function editAssignment(assignmentId: string, changes: Record<string, string>) {
-  const { data } = await api.patch<AssignmentEditResult>(`/assignments/${assignmentId}`, { changes });
+export async function editAssignment(assignmentId: string, changes: Record<string, string>, skipCstIfUnchanged = false) {
+  const { data } = await api.patch<AssignmentEditResult>(`/assignments/${assignmentId}`, { changes, skip_cst_if_unchanged: skipCstIfUnchanged });
   return data;
 }
 

@@ -364,6 +364,14 @@ const BULK_RELEASE_ASSIGNMENT_TEMPLATE = [
   "87.101.152.0/30,,Example Customer,SVC-1,Migration cleanup"
 ].join("\n");
 
+// Bulk update: cidr (or assignmentId) identifies the assignment; a filled cell changes that field, an empty
+// cell keeps it. Any editable field may be a column (camelCase or snake_case).
+const BULK_UPDATE_ASSIGNMENT_TEMPLATE = [
+  "cidr,assignmentId,customerName,organizationName,organizationId,customerTypeId,regionId,cityId,fullName,mobileNumber,idNumber,email,serviceId,serviceDescription,accessTechnologyId,assignmentDate,notes",
+  "87.101.152.0/30,,Example Customer Renamed,,,,,,New Contact Name,966500000000,,contact@example.com,,,,,Contact updated",
+  "87.101.152.4/30,,,,,,14,1,,,,,SVC-2,,,2026-11-21,"
+].join("\n");
+
 const BULK_SUBNET_TEMPLATE = [
   "cidr,StartIP,EndIP,Total,name,region,maintainer,description",
   "5.42.226.0/24,,,,Orbit unassigned subnet,Riyadh,ORBIT-MNT,Unassigned subnet owned by Orbit maintainer",
@@ -906,6 +914,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
   // Several Siebel rows can match one (LIKE) service ID: the user picks one before the form is filled.
   const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
+  const [siebelQuerying, setSiebelQuerying] = useState(false);
   useEffect(() => {
     if (assignmentForm.assignment_target_type !== "business_customer") setSiebelMatches((current) => (current.length ? [] : current));
   }, [assignmentForm.assignment_target_type]);
@@ -973,6 +982,9 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [bulkAssignmentFileName, setBulkAssignmentFileName] = useState("");
   const [bulkReleaseCsv, setBulkReleaseCsv] = useState("");
   const [bulkReleaseFileName, setBulkReleaseFileName] = useState("");
+  const [bulkUpdateCsv, setBulkUpdateCsv] = useState("");
+  const [bulkUpdateFileName, setBulkUpdateFileName] = useState("");
+  const [bulkUpdateSkipCst, setBulkUpdateSkipCst] = useState(true);
   const [newUser, setNewUser] = useState({ username: "", password: "", role: "operator" as User["role"] });
   const [passwordReset, setPasswordReset] = useState({ userId: "", password: "" });
   const [confirm, setConfirm] = useState<{ title: string; detail: string; action: () => void; destructive?: boolean } | null>(null);
@@ -1742,9 +1754,9 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                     })
                   });
                 }}
-                onEditAssignment={async (assignmentId, changes) => {
+                onEditAssignment={async (assignmentId, changes, skipCstIfUnchanged) => {
                   try {
-                    const result = await editAssignment(assignmentId, changes);
+                    const result = await editAssignment(assignmentId, changes, skipCstIfUnchanged);
                     setNotice({ title: result.changed_fields.length ? "Assignment Updated" : "No Changes", detail: result.message });
                     refresh();
                     return true;
@@ -1907,9 +1919,16 @@ ${errorMessage(error)}`
                   setNotice({ title: "BSS Delta Sync", detail: `${data.message}. ${data.updated} updated, ${data.unchanged} unchanged, ${data.ambiguous ?? 0} ambiguous (skipped), ${data.failed} failed.` });
                 })}
                 siebelMatches={siebelMatches}
+                siebelQuerying={siebelQuerying}
                 onLookupSiebelService={(serviceId) => run(async () => {
                   setSiebelMatches([]);
-                  const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId });
+                  setSiebelQuerying(true);
+                  let data: SiebelLookupResponse;
+                  try {
+                    data = (await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId })).data;
+                  } finally {
+                    setSiebelQuerying(false);
+                  }
                   if (!data.found) {
                     // Details of an earlier lookup must not stay with this service ID.
                     setAssignmentForm((current) => clearSiebelFields(current));
@@ -2006,6 +2025,21 @@ ${errorMessage(error)}`
                   }
                   const { data } = await api.post<BulkBatch>("/assignments/bulk-release", { csv_text: bulkReleaseCsv, file_name: bulkReleaseFileName, dry_run: dryRun }, { timeout: 15 * 60 * 1000 });
                   setNotice({ title: dryRun ? "Bulk release preview started" : "Bulk release started", detail: `${data.id} is processing ${data.total_rows} rows${dryRun ? " without changing data" : ""}. Open Details in Bulk Transaction History for per-row results.` });
+                  void bulkBatchesQuery.refetch();
+                })}
+                updateCsv={bulkUpdateCsv}
+                updateFileName={bulkUpdateFileName}
+                onUpdateCsv={setBulkUpdateCsv}
+                onUpdateFileName={setBulkUpdateFileName}
+                updateSkipCst={bulkUpdateSkipCst}
+                onUpdateSkipCst={setBulkUpdateSkipCst}
+                onUpdateAssignments={(dryRun) => run(async () => {
+                  const rows = bulkUpdateCsv.split(/\r?\n/).filter(Boolean).length - 1;
+                  if (!dryRun && !window.confirm(`Update ${rows} assignment(s)? Filled cells replace the current values; empty cells keep them. Records held in CST are listed in Create Migration Job as UpdateLIR${bulkUpdateSkipCst ? " only when the data CST receives changes" : " for every change"}. Run Preview first if you have not.`)) {
+                    return;
+                  }
+                  const { data } = await api.post<BulkBatch>("/assignments/bulk-update", { csv_text: bulkUpdateCsv, file_name: bulkUpdateFileName, dry_run: dryRun, skip_cst_if_unchanged: bulkUpdateSkipCst }, { timeout: 15 * 60 * 1000 });
+                  setNotice({ title: dryRun ? "Bulk update preview started" : "Bulk update started", detail: `${data.id} is processing ${data.total_rows} rows${dryRun ? " without changing data" : ""}. Open Details in Bulk Transaction History for per-row results.` });
                   void bulkBatchesQuery.refetch();
                 })}
               />
@@ -3170,7 +3204,7 @@ function ResourceSummary({
   onRelease: (resource: ManagedResource) => void;
   onRetire: (resource: ManagedResource) => void;
   onDeleteRetired: (resource: ManagedResource) => void;
-  onEditAssignment: (assignmentId: string, changes: Record<string, string>) => Promise<boolean>;
+  onEditAssignment: (assignmentId: string, changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<boolean>;
 }) {
   const [editingId, setEditingId] = useState("");
   useEffect(() => setEditingId(""), [resource?.id]);
@@ -3238,8 +3272,8 @@ function ResourceSummary({
           key={assignment.id}
           assignment={assignment}
           onCancel={() => setEditingId("")}
-          onSave={async (changes) => {
-            if (await onEditAssignment(assignment.id, changes)) setEditingId("");
+          onSave={async (changes, skipCstIfUnchanged) => {
+            if (await onEditAssignment(assignment.id, changes, skipCstIfUnchanged)) setEditingId("");
           }}
         />
       ) : null}
@@ -3485,6 +3519,7 @@ function AssignmentManagement(props: {
   onRefreshSiebelAssignment: (assignment: Assignment) => void;
   onLookupSiebelService: (serviceId: string) => void;
   siebelMatches: SiebelLookupMatch[];
+  siebelQuerying: boolean;
   onSelectSiebelMatch: (match: SiebelLookupMatch) => void;
 }) {
   const [workflow, setWorkflow] = useState<AssignmentWorkflow>("assign");
@@ -3622,10 +3657,18 @@ function AssignmentManagement(props: {
               <span className="text-xs font-medium text-muted-foreground">BSS service ID</span>
               <Input value={props.form.service_id} onChange={(event) => update("service_id", event.target.value)} placeholder="Service ID" />
             </label>
-            <Button variant="secondary" onClick={() => props.onLookupSiebelService(props.form.service_id)} disabled={!props.form.service_id.trim()}>
-              <Search className="h-4 w-4" />
-              Query Siebel
+            <Button variant="secondary" onClick={() => props.onLookupSiebelService(props.form.service_id)} disabled={!props.form.service_id.trim() || props.siebelQuerying} aria-busy={props.siebelQuerying}>
+              {props.siebelQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              {props.siebelQuerying ? "Querying Siebel…" : "Query Siebel"}
             </Button>
+            {props.siebelQuerying ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground md:col-span-2" role="status">
+                <span className="relative h-1 flex-1 overflow-hidden rounded bg-muted">
+                  <span className="absolute inset-y-0 left-0 w-1/3 animate-pulse rounded bg-primary" />
+                </span>
+                Looking up service ID {props.form.service_id} in Siebel…
+              </div>
+            ) : null}
             {props.siebelMatches.length > 1 && siebelMatchesApply(props.siebelMatches, props.form.service_id) ? (
               <label className="grid gap-1 md:col-span-2">
                 <span className="text-xs font-medium text-muted-foreground">{props.siebelMatches.length} Siebel rows match: choose one to fill in the details</span>
@@ -4195,12 +4238,13 @@ function AssignmentEditCard({
   onCancel
 }: {
   assignment: Assignment;
-  onSave: (changes: Record<string, string>) => Promise<void>;
+  onSave: (changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<void>;
   onCancel: () => void;
 }) {
   const original = assignment as unknown as Record<string, unknown>;
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...original }));
   const [saving, setSaving] = useState(false);
+  const [skipCst, setSkipCst] = useState(false);
   const groups = useMemo(() => assignmentEditGroups(assignment.assignment_target_type), [assignment.assignment_target_type]);
   const changes = Object.fromEntries(
     groups
@@ -4228,6 +4272,10 @@ function AssignmentEditCard({
           />
         ))}
         <div className="flex flex-wrap items-center justify-end gap-2">
+          <label className="mr-auto flex items-center gap-2 text-xs text-muted-foreground">
+            <input type="checkbox" checked={skipCst} onChange={(event) => setSkipCst(event.target.checked)} className="h-4 w-4 accent-[hsl(var(--primary))]" />
+            Skip CST when CST data does not change (e.g. order number, notes)
+          </label>
           <span className="text-xs text-muted-foreground">{changedCount ? `${changedCount} field(s) changed: ${Object.keys(changes).join(", ")}` : "No changes yet"}</span>
           <Button variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
           <Button
@@ -4235,7 +4283,7 @@ function AssignmentEditCard({
             onClick={async () => {
               setSaving(true);
               try {
-                await onSave(changes);
+                await onSave(changes, skipCst);
               } finally {
                 setSaving(false);
               }
@@ -4590,6 +4638,13 @@ function BulkOperations(props: {
   onReleaseFileName: (value: string) => void;
   onReleaseAssignments: (dryRun: boolean) => void;
   onResubmitFailed: (batch: BulkBatch) => void;
+  updateCsv: string;
+  updateFileName: string;
+  onUpdateCsv: (value: string) => void;
+  onUpdateFileName: (value: string) => void;
+  onUpdateAssignments: (dryRun: boolean) => void;
+  updateSkipCst: boolean;
+  onUpdateSkipCst: (value: boolean) => void;
 }) {
   function loadCsv(file: File | undefined, onLoad: (value: string) => void, onFileName: (value: string) => void, normalize?: (value: string) => string) {
     if (!file) {
@@ -4747,6 +4802,55 @@ function BulkOperations(props: {
             </div>
           </CardContent>
         </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>Bulk Update: Assignments</CardTitle>
+            <CardDescription>Change the data of existing assignments (never the subnet). Saved locally like Edit Assignment: records held in CST are listed in Create Migration Job as UpdateLIR, waiting CST jobs send the new data when pushed, and RIPE objects whose name changes are listed in the RIPE Sync Worklist.</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-3">
+            <input
+              className="block w-full rounded-md border bg-muted/40 px-3 py-2 text-sm"
+              type="file"
+              accept=".csv,text/csv"
+              onChange={(event) => loadCsv(event.target.files?.[0], props.onUpdateCsv, props.onUpdateFileName)}
+            />
+            <p className="text-sm text-muted-foreground">
+              {props.updateCsv ? `${props.updateCsv.split(/\r?\n/).filter(Boolean).length - 1} data rows loaded${props.updateFileName ? ` from ${props.updateFileName}` : ""}` : "No file loaded"}
+            </p>
+            <ToggleSwitch
+              label="Skip CST when CST data does not change"
+              description={props.updateSkipCst ? "On: an UpdateLIR is listed in Create Migration Job only when what CST receives changes (organization, contact, region, dates...). Changes to order number, notes or approvals are saved locally only." : "Off: every updated record held in CST is listed in Create Migration Job as UpdateLIR, even when CST would receive the same data."}
+              checked={props.updateSkipCst}
+              onChange={props.onUpdateSkipCst}
+            />
+            <div className="rounded-md border bg-muted/20 p-3">
+              <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                <div>
+                  <p className="text-sm font-semibold">Update template</p>
+                  <p className="text-xs text-muted-foreground">cidr identifies the assignment (assignmentId when a CIDR has more than one). Every other column is a field to change: a filled cell replaces the value, an empty cell keeps it. Keep only the columns you need. The subnet, assignment type, status and sync columns cannot be updated. In Excel, format IDs and phone numbers as Text.</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" onClick={() => { props.onUpdateCsv(BULK_UPDATE_ASSIGNMENT_TEMPLATE); props.onUpdateFileName("bulk-update-assignment-template.csv"); }}>
+                    Load Template
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => downloadBlob(`bulk-update-assignment-template-${today()}.csv`, "text/csv;charset=utf-8", BULK_UPDATE_ASSIGNMENT_TEMPLATE)}>
+                    <FileDown className="h-4 w-4" />
+                    Download Template
+                  </Button>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" className="w-fit" onClick={() => props.onUpdateAssignments(true)} disabled={!props.updateCsv.trim()}>
+                Preview (Dry Run)
+              </Button>
+              <Button className="w-fit" onClick={() => props.onUpdateAssignments(false)} disabled={!props.updateCsv.trim()}>
+                <Upload className="h-4 w-4" />
+                Update Assignments
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
       </div>
       <Card>
         <CardHeader>
@@ -4895,6 +4999,12 @@ function bulkOperationLabel(value: string) {
   }
   if (value === "ASSIGNMENT_RELEASE_PREVIEW") {
     return "Assignment Release (Preview)";
+  }
+  if (value === "ASSIGNMENT_UPDATE") {
+    return "Assignment Update";
+  }
+  if (value === "ASSIGNMENT_UPDATE_PREVIEW") {
+    return "Assignment Update (Preview)";
   }
   return value;
 }
