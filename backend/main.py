@@ -12815,6 +12815,111 @@ def deleted_assignments_report(date_from: str = "", date_to: str = "", search: s
         return deleted_assignment_states(connection, [deleted_assignment_from_row(row) for row in rows])
 
 
+class ResourceHistoryEvent(BaseModel):
+    id: str
+    timestamp: str
+    user: str
+    action: str
+    label: str
+    cidr: str = ""
+    customer: str = ""
+    service_id: str = ""
+    status: str = ""
+    detail: str = ""
+
+
+# Lifecycle events a business user follows on Resource Summary (technical CST/RIPE sync steps are left out).
+RESOURCE_LIFECYCLE_ACTIONS = {
+    "Subnet Allocation": "Assigned",
+    "Assignment Changes": "Status changed",
+    "Assignment Edited": "Assignment details edited",
+    "BSS Delta Sync": "Customer details refreshed from BSS",
+    "Subnet Release": "Released (unassigned)",
+    "Bulk Assignment Release Reason": "Release reason",
+    "Retired Resource Deletion": "Retired subnet deleted",
+    "Reservation Auto Release": "Reservation expired",
+    "RIPE Assignment Removal": "Released (removed from RIPE)",
+    "Partial LIR Reassignment Started": "Partial reassignment started",
+    "Partial LIR Reassignment Completed": "Partial reassignment completed",
+    "Pool Creation": "Pool created",
+    "Pool Modification": "Pool updated",
+    "Pool Deletion": "Pool deleted",
+    "RIPE Allocation Reduction Applied": "Pool reduced to its RIPE allocation",
+}
+
+
+def audit_json(value: str) -> object:
+    try:
+        return json.loads(value or "")
+    except (TypeError, ValueError):
+        return None
+
+
+def history_owner_fields(data: object) -> tuple[str, str, str, str]:
+    """(cidr, customer, service ID, status) from an assignment or pool snapshot in an audit value."""
+    if not isinstance(data, dict):
+        return "", "", "", ""
+    customer = next((str(data.get(key) or "").strip() for key in ("customer_name", "organization_name", "full_name", "internal_application_name", "name") if str(data.get(key) or "").strip()), "")
+    if customer.startswith("Pending BSS"):
+        customer = ""
+    service_id = str(data.get("service_id") or "").strip()
+    if service_id.startswith("BSS-PENDING"):
+        service_id = ""
+    return str(data.get("cidr") or "").strip(), customer, service_id, str(data.get("status") or "").strip()
+
+
+def resource_history_event(row: sqlite3.Row, current: dict) -> ResourceHistoryEvent:
+    action = str(row["action"])
+    old, new = audit_json(str(row["old_value"] or "")), audit_json(str(row["new_value"] or ""))
+    cidr, customer, service_id, status = history_owner_fields(new if isinstance(new, dict) and ("cidr" in new or "customer_name" in new) else old)
+    detail = ""
+    if action == "Assignment Changes" and isinstance(old, dict) and isinstance(new, dict):
+        detail = f"Status {old.get('status', '?')} → {new.get('status', '?')}"
+    elif action == "Assignment Edited" and isinstance(new, dict):
+        changes = new.get("changes") if isinstance(new.get("changes"), dict) else {}
+        detail = "Changed: " + ", ".join(sorted(changes)) if changes else ""
+        customer = str(changes.get("customer_name") or changes.get("organization_name") or current.get("customer", ""))
+        service_id = str(changes.get("service_id") or current.get("service_id", ""))
+        cidr = current.get("cidr", "")
+    elif action == "Bulk Assignment Release Reason":
+        detail = f"Reason: {row['new_value']}"[:300]
+        customer, service_id, cidr = current.get("customer", ""), current.get("service_id", ""), current.get("cidr", "")
+    elif action.startswith("Partial LIR Reassignment") and isinstance(new, dict):
+        requested = str(new.get("requestedCidr") or "")
+        fragments = new.get("unassignedFragments") if isinstance(new.get("unassignedFragments"), list) else []
+        detail = f"{cidr} → assigned {requested}" + (f"; unassigned {', '.join(str(item) for item in fragments)}" if fragments else "")
+    elif action in {"Subnet Release", "Retired Resource Deletion", "Reservation Auto Release"} and not isinstance(new, dict):
+        detail = str(row["new_value"] or "")[:300]
+    elif action == "RIPE Allocation Reduction Applied":
+        detail = str(row["new_value"] or "")[:300]
+    return ResourceHistoryEvent(
+        id=str(row["id"]), timestamp=str(row["timestamp"]), user=str(row["user"] or ""), action=action,
+        label=RESOURCE_LIFECYCLE_ACTIONS.get(action, action), cidr=cidr, customer=customer, service_id=service_id, status=status, detail=detail,
+    )
+
+
+@app.get("/resources/history", response_model=list[ResourceHistoryEvent])
+def resource_history(cidr: str, entity_id: str = "", limit: int = 50) -> list[ResourceHistoryEvent]:
+    """Lifecycle history of one subnet from the full audit log (not only the latest events)."""
+    network = str(normalize_network(cidr))
+    marks = ",".join("?" for _ in RESOURCE_LIFECYCLE_ACTIONS)
+    quoted = f'%"{network}"%'
+    with connect() as connection:
+        rows = connection.execute(
+            f"""SELECT * FROM audit_events
+                WHERE action IN ({marks})
+                  AND ((? != '' AND entity_id = ?) OR old_value LIKE ? OR new_value LIKE ?)
+                ORDER BY timestamp DESC LIMIT ?""",
+            (*RESOURCE_LIFECYCLE_ACTIONS, entity_id, entity_id, quoted, quoted, max(1, min(limit, 200))),
+        ).fetchall()
+        current: dict = {"cidr": network}
+        if entity_id:
+            assignment_row = connection.execute("SELECT * FROM assignments WHERE id = ?", (entity_id,)).fetchone()
+            if assignment_row is not None:
+                _cidr, current["customer"], current["service_id"], _status = history_owner_fields(dict(assignment_row))
+    return [resource_history_event(row, current) for row in rows]
+
+
 @app.get("/audit", response_model=list[AuditEvent])
 def list_audit_events() -> list[AuditEvent]:
     with connect() as connection:

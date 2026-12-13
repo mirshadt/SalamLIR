@@ -112,6 +112,7 @@ import {
   retryFailedCstBatch,
   deleteCstBatch,
   editAssignment,
+  getResourceHistory,
   pushPendingCstJobs,
   removeAlreadyAppliedCstJobs,
   reviewCstMigrationJobs,
@@ -1186,6 +1187,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
     void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
     void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
     void queryClient.invalidateQueries({ queryKey: ["audit"] });
+    void queryClient.invalidateQueries({ queryKey: ["resource-history"] });
     void queryClient.invalidateQueries({ queryKey: ["users"] });
     void queryClient.invalidateQueries({ queryKey: ["siebel-config"] });
     void queryClient.invalidateQueries({ queryKey: ["bulk-batches"] });
@@ -3172,6 +3174,12 @@ function ResourceSummary({
 }) {
   const [editingId, setEditingId] = useState("");
   useEffect(() => setEditingId(""), [resource?.id]);
+  const historyEntityId = resource?.source?.id ?? "";
+  const historyQuery = useQuery({
+    queryKey: ["resource-history", resource?.cidr ?? "", historyEntityId],
+    queryFn: () => getResourceHistory(resource?.cidr ?? "", historyEntityId),
+    enabled: Boolean(resource?.cidr) && resource?.type !== "IP Address",
+  });
   if (!resource) {
     return <EmptyState title="No Resource Selected" detail="Register or import a subnet to begin using the common Resource Summary page." />;
   }
@@ -3180,7 +3188,7 @@ function ResourceSummary({
   const children = resources
     .filter((item) => item.parentId === resource.id)
     .sort((left, right) => left.startNumber - right.startNumber || left.prefix - right.prefix || resourceTypeLabel(left).localeCompare(resourceTypeLabel(right)));
-  const history = auditEvents.filter((event) => event.entity_id === resource.id || event.new_value.includes(resource.cidr) || event.old_value.includes(resource.cidr)).slice(0, 10);
+  const history = historyQuery.data ?? [];
   const actions = resourceActions(resource, children);
   const assignment = resource.source && "customer_name" in resource.source ? resource.source : null;
   const editBlockedReason = !assignment
@@ -3326,16 +3334,26 @@ function ResourceSummary({
       <Card>
         <CardHeader>
           <CardTitle>Resource History</CardTitle>
-          <CardDescription>Create, update, split, merge, assign, release, reserve, and restore events.</CardDescription>
+          <CardDescription>Lifecycle of this subnet: assignment, status change, edit, release and partial reassignment, with the customer and service ID at the time.</CardDescription>
         </CardHeader>
         <CardContent className="grid gap-2">
           {history.map((event) => (
-            <div key={event.id} className="rounded-md border bg-muted/20 p-3">
-              <p className="font-semibold">{event.action}</p>
-              <p className="text-sm text-muted-foreground">{event.user} / {event.timestamp}</p>
+            <div key={event.id} className="grid gap-1 rounded-md border bg-muted/20 p-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <p className="font-semibold">{event.label}</p>
+                <p className="text-xs text-muted-foreground">{formatHistoryTime(event.timestamp)} · {event.user}</p>
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+                <span><span className="text-muted-foreground">Customer </span>{event.customer || "-"}</span>
+                <span><span className="text-muted-foreground">Service ID </span>{event.service_id || "-"}</span>
+                {event.cidr && event.cidr !== resource.cidr ? <span><span className="text-muted-foreground">Subnet </span>{event.cidr}</span> : null}
+                {event.status ? <span><span className="text-muted-foreground">Status </span>{event.status}</span> : null}
+              </div>
+              {event.detail ? <p className="text-xs text-muted-foreground">{event.detail}</p> : null}
             </div>
           ))}
-          {!history.length ? <p className="text-sm text-muted-foreground">No resource-specific history yet.</p> : null}
+          {historyQuery.isLoading ? <p className="text-sm text-muted-foreground">Loading history…</p> : null}
+          {!historyQuery.isLoading && !history.length ? <p className="text-sm text-muted-foreground">No lifecycle history for this subnet yet.</p> : null}
         </CardContent>
       </Card>
     </div>
@@ -7274,6 +7292,11 @@ function parseSearchFiltersParam(value: string | null): SearchFilterCriterion[] 
   } catch {
     return [];
   }
+}
+
+function formatHistoryTime(value: string) {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }
 
 function viewFromPath(pathname: string): ViewKey {
