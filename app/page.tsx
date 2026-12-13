@@ -5102,9 +5102,8 @@ function GlobalSearchPanel({
               <CardDescription>{results.length} matching resources. Select any result to open the Resource Summary page.</CardDescription>
             </div>
             {onPopOut ? (
-              <Button variant="outline" size="sm" onClick={onPopOut} title="Open the results in a separate window">
+              <Button variant="outline" size="icon" onClick={onPopOut} title="Pop out results" aria-label="Pop out results">
                 <ExternalLink className="h-4 w-4" />
-                Pop out
               </Button>
             ) : null}
           </div>
