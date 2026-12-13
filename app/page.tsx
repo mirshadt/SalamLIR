@@ -906,6 +906,7 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
   const [assignmentForm, setAssignmentForm] = useState<AssignmentPayload>({ ...emptyAssignment, cidr: "", customer_name: "", assignment_date: today() });
   // Several Siebel rows can match one (LIKE) service ID: the user picks one before the form is filled.
   const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
+  const [siebelQuerying, setSiebelQuerying] = useState(false);
   useEffect(() => {
     if (assignmentForm.assignment_target_type !== "business_customer") setSiebelMatches((current) => (current.length ? [] : current));
   }, [assignmentForm.assignment_target_type]);
@@ -1907,9 +1908,16 @@ ${errorMessage(error)}`
                   setNotice({ title: "BSS Delta Sync", detail: `${data.message}. ${data.updated} updated, ${data.unchanged} unchanged, ${data.ambiguous ?? 0} ambiguous (skipped), ${data.failed} failed.` });
                 })}
                 siebelMatches={siebelMatches}
+                siebelQuerying={siebelQuerying}
                 onLookupSiebelService={(serviceId) => run(async () => {
                   setSiebelMatches([]);
-                  const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId });
+                  setSiebelQuerying(true);
+                  let data: SiebelLookupResponse;
+                  try {
+                    data = (await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: serviceId })).data;
+                  } finally {
+                    setSiebelQuerying(false);
+                  }
                   if (!data.found) {
                     // Details of an earlier lookup must not stay with this service ID.
                     setAssignmentForm((current) => clearSiebelFields(current));
@@ -3485,6 +3493,7 @@ function AssignmentManagement(props: {
   onRefreshSiebelAssignment: (assignment: Assignment) => void;
   onLookupSiebelService: (serviceId: string) => void;
   siebelMatches: SiebelLookupMatch[];
+  siebelQuerying: boolean;
   onSelectSiebelMatch: (match: SiebelLookupMatch) => void;
 }) {
   const [workflow, setWorkflow] = useState<AssignmentWorkflow>("assign");
@@ -3622,10 +3631,18 @@ function AssignmentManagement(props: {
               <span className="text-xs font-medium text-muted-foreground">BSS service ID</span>
               <Input value={props.form.service_id} onChange={(event) => update("service_id", event.target.value)} placeholder="Service ID" />
             </label>
-            <Button variant="secondary" onClick={() => props.onLookupSiebelService(props.form.service_id)} disabled={!props.form.service_id.trim()}>
-              <Search className="h-4 w-4" />
-              Query Siebel
+            <Button variant="secondary" onClick={() => props.onLookupSiebelService(props.form.service_id)} disabled={!props.form.service_id.trim() || props.siebelQuerying} aria-busy={props.siebelQuerying}>
+              {props.siebelQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              {props.siebelQuerying ? "Querying Siebel…" : "Query Siebel"}
             </Button>
+            {props.siebelQuerying ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground md:col-span-2" role="status">
+                <span className="relative h-1 flex-1 overflow-hidden rounded bg-muted">
+                  <span className="absolute inset-y-0 left-0 w-1/3 animate-pulse rounded bg-primary" />
+                </span>
+                Looking up service ID {props.form.service_id} in Siebel…
+              </div>
+            ) : null}
             {props.siebelMatches.length > 1 && siebelMatchesApply(props.siebelMatches, props.form.service_id) ? (
               <label className="grid gap-1 md:col-span-2">
                 <span className="text-xs font-medium text-muted-foreground">{props.siebelMatches.length} Siebel rows match: choose one to fill in the details</span>
