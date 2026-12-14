@@ -233,6 +233,24 @@ Deletions from before the table existed are rebuilt from the audit trail at star
 
 In **Global Search**, the pop-out icon (tooltip "Pop out results") on the Search Results card opens only the Search Results area in a separate browser window, using the full window height. It shows the results of the main window's search text and filters and follows them as they change there (same browser, same site). Selecting a CIDR in the pop-out opens its Resource Summary in the main window; if the main window was closed, the pop-out continues as the full app. If the browser blocks the window, allow pop-ups for the site.
 
+### 8.2.5 RIPE Reconciliation
+
+**RIPE Reconciliation** (Main Workflows tile; also in Reporting next to the RIPE Assignment Report) compares the RIPE inetnum assignments of maintainer ITC-NOC-MNT with the active public LIR assignments, per subnet. **Run reconciliation** starts a background job that reads all RIPE assignments once; the last 10 runs are kept (API: `POST /ripe/reconciliation/runs`, `GET /ripe/reconciliation/runs`, `GET /ripe/reconciliation/runs/{id}/rows?category=&search=&offset=&limit=`). If RIPE cannot be read the run fails instead of reporting every subnet as LIR only.
+
+Results per subnet:
+
+| Result | Meaning |
+| --- | --- |
+| Matched | Same range, customer name matches (confidence 85+), all attributes equal |
+| Attribute differences | Same range and customer; netname, descr, status, country, admin-c, tech-c or mnt-by differ from what the LIR would publish (each shown RIPE vs LIR) |
+| Name review | Same range, name confidence 60–84: probably the same customer, check it |
+| Name mismatch | Same range, name confidence below 60 |
+| Size mismatch | RIPE and LIR cover the space with different subnet sizes (the overlapping LIR subnets are listed) |
+| RIPE only | RIPE inetnum without an active LIR assignment |
+| LIR only | Active public LIR assignment without a RIPE inetnum |
+
+**Name confidence (0–100)** compares the RIPE netname, descr and org with the LIR customer and organization names, ignoring case, special characters, underscores (RIPE netnames such as ARAB_INVESTMENT_COMPANY) and filler words (Co., Company, Ltd., LLC, Est., Trading, the, and…). It combines character similarity, shared words, one name contained in the other, and acronyms (CITC, STC); the best pair counts. The matching names are shown next to the score. Tiles filter by result; Export CSV includes every row of the current filter.
+
 ### 8.3 Administration
 
 Administration contains:
