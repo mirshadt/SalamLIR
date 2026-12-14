@@ -63,6 +63,25 @@ class CstUpdateBulkTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 50)
         self.assertTrue(all(size == 1 for _operation, size in self.requests))
 
+    def test_updates_are_grouped_in_a_mixed_push(self):
+        self.queue_updates(120)
+        with app.connect() as connection:  # one new subnet in another batch: a SendLIR in the same push
+            extra = app.cst_resource_from_network(ip_network("87.101.200.0/30"), app.stable_uuid("bulk-update", "extra"), app.BULK_UNASSIGNED_FRAGMENT_SOURCE, "x", "x")
+            app.upsert_resource_record(connection, extra)
+            app.create_cst_sync_jobs(connection, [(extra, "SEND")], "MANUAL_LIR_MIGRATION", queue_only=True)
+        result = self.push()
+        self.assertEqual(sorted(self.requests), sorted([("UPDATE", 120), ("SEND", 1)]))
+        self.assertEqual(result.success_jobs, 121)
+
+    def test_chain_steps_are_sent_alone(self):
+        self.queue_updates(60)
+        with app.connect() as connection:
+            first = connection.execute("SELECT id FROM cst_sync_jobs WHERE operation = 'UPDATE' AND status = 'PENDING' ORDER BY created_at, sequence_no LIMIT 1").fetchone()["id"]
+            connection.execute("UPDATE cst_sync_jobs SET depends_on_job_id = ? WHERE id = ?", (f"{app.CST_CHAIN_HEAD_PREFIX}test", first))
+        self.push()
+        self.assertIn(("UPDATE", 1), self.requests)
+        self.assertIn(("UPDATE", 59), self.requests)
+
 
 if __name__ == "__main__":
     unittest.main()

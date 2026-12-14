@@ -4647,14 +4647,19 @@ def update_existing_cst_job_result(
         )
 
 
-# UpdateLIR in bulk: when every job pushed together is an UpdateLIR and there are more than this many,
-# they are sent to CST grouped, up to CST_UPDATE_BULK_MAX records per UpdateLIRData request.
+# UpdateLIR in bulk: when a push holds more than CST_UPDATE_BULK_MIN UpdateLIRs, consecutive ones are sent
+# grouped, up to CST_UPDATE_BULK_MAX records per UpdateLIRData request; other operations in the same push keep
+# their place in the order. Chain steps (partial reassignment) are always sent on their own.
 CST_UPDATE_BULK_MIN = 50
 CST_UPDATE_BULK_MAX = 200
 
 
+def cst_row_is_groupable_update(row: sqlite3.Row) -> bool:
+    return str(row["operation"]) == "UPDATE" and not str(row["depends_on_job_id"] or "")
+
+
 def cst_update_bulk_applies(rows: list[sqlite3.Row]) -> bool:
-    return len(rows) > CST_UPDATE_BULK_MIN and all(str(row["operation"]) == "UPDATE" for row in rows)
+    return sum(1 for row in rows if cst_row_is_groupable_update(row)) > CST_UPDATE_BULK_MIN
 
 
 def cst_group_size(operation: str, send_payload_batch_size: int, update_bulk: bool) -> int:
@@ -10297,12 +10302,14 @@ def process_cst_batch_pending_jobs(connection: sqlite3.Connection, batch_id: str
         row = rows[index]
         job = cst_job_from_row(row)
         group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+        if job.operation == "UPDATE" and not cst_row_is_groupable_update(row):
+            group_size = 1
         if job.operation in {"SEND", "UPDATE"} and group_size > 1:
             send_rows: list[sqlite3.Row] = []
             provider_id = ""
             while index < len(rows) and len(send_rows) < group_size:
                 candidate = cst_job_from_row(rows[index])
-                if candidate.operation != job.operation:
+                if candidate.operation != job.operation or (job.operation == "UPDATE" and not cst_row_is_groupable_update(rows[index])):
                     break
                 resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                 candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10663,12 +10670,14 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
                 row = rows[index]
                 job = cst_job_from_row(row)
                 group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+                if job.operation == "UPDATE" and not cst_row_is_groupable_update(row):
+                    group_size = 1
                 if job.operation in {"SEND", "UPDATE"} and group_size > 1:
                     send_rows: list[sqlite3.Row] = []
                     provider_id = ""
                     while index < len(rows) and len(send_rows) < group_size:
                         candidate = cst_job_from_row(rows[index])
-                        if candidate.operation != job.operation:
+                        if candidate.operation != job.operation or (job.operation == "UPDATE" and not cst_row_is_groupable_update(rows[index])):
                             break
                         resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                         candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10712,7 +10721,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
         failed_jobs=failed_jobs,
         pending_jobs=pending_jobs,
         not_required_jobs=not_required_jobs,
-        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (all UpdateLIR, more than " + str(CST_UPDATE_BULK_MIN) + ")" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
+        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (more than " + str(CST_UPDATE_BULK_MIN) + " UpdateLIRs in this push)" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
         effective_limit=effective_limit,
         batch_size_limit=batch_size_limit,
         send_payload_batch_size=send_payload_batch_size,
