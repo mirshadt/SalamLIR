@@ -1180,6 +1180,50 @@ export async function getDashboardChanges(dateFrom: string, dateTo: string) {
   return data;
 }
 
+export type RipeReconciliationRun = {
+  id: string;
+  status: "RUNNING" | "COMPLETED" | "FAILED" | string;
+  started_at: string;
+  completed_at: string;
+  ripe_rows: number;
+  lir_rows: number;
+  summary: Record<string, number>;
+  message: string;
+};
+
+export type RipeReconciliationRow = {
+  category: string;
+  cidr: string;
+  ripe_inetnum: string;
+  ripe_netname: string;
+  ripe_descr: string;
+  ripe_status: string;
+  ripe_last_modified: string;
+  local_cidr: string;
+  local_assignment_id: string;
+  local_customer: string;
+  local_target: string;
+  confidence: number;
+  matched_names: string;
+  differences: Array<{ attribute: string; ripe: string; lir: string }>;
+  note: string;
+};
+
+export async function startRipeReconciliation() {
+  const { data } = await api.post<RipeReconciliationRun>("/ripe/reconciliation/runs");
+  return data;
+}
+
+export async function getRipeReconciliationRuns() {
+  const { data } = await api.get<RipeReconciliationRun[]>("/ripe/reconciliation/runs");
+  return data;
+}
+
+export async function getRipeReconciliationRows(runId: string, params: { category?: string; search?: string; offset?: number; limit?: number }) {
+  const { data } = await api.get<{ run: RipeReconciliationRun; total: number; rows: RipeReconciliationRow[] }>(`/ripe/reconciliation/runs/${runId}/rows`, { params });
+  return data;
+}
+
 export async function getAuditEvents() {
   const { data } = await api.get<AuditEvent[]>("/audit");
   return data;

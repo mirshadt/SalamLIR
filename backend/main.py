@@ -1,5 +1,6 @@
 from datetime import date as calendar_date, datetime, time as datetime_time, timedelta, timezone
-from collections import defaultdict
+from collections import Counter, defaultdict
+from typing import Callable
 import base64
 import bisect
 import csv
@@ -37,6 +38,7 @@ from pydantic import BaseModel, Field
 
 from backend.ipam_core_services.audit_service import AuditContext, AuditService
 from backend import ripe_integration_service as ripe_service
+from backend import ripe_reconciliation
 
 
 DB_PATH = Path(__file__).with_name("ipam.db")
@@ -5773,6 +5775,11 @@ def init_db() -> None:
         connection.executescript(DELETED_ASSIGNMENTS_SCHEMA)
         connection.executescript(ASSIGNMENT_GENERATION_SCHEMA)
         connection.executescript(RIPE_ALLOCATION_DISCREPANCY_SCHEMA)
+        connection.executescript(RIPE_RECONCILIATION_SCHEMA)
+        connection.execute(
+            "UPDATE ripe_reconciliation_runs SET status = 'FAILED', completed_at = ?, message = 'Interrupted: the API restarted while the job was running' WHERE status = 'RUNNING'",
+            (now_iso(),),
+        )
         discrepancy_columns = {row["name"] for row in connection.execute("PRAGMA table_info(ripe_allocation_discrepancies)").fetchall()}
         for column in ("counted_at", "claimed_at"):
             if column not in discrepancy_columns:
@@ -6711,6 +6718,31 @@ RIPE_DISCREPANCY_CONFIRM_RUNS = 2
 RIPE_DISCREPANCY_MIN_GAP_SECONDS = 3600  # a repeat sighting counts as a new observation only after this gap
 RIPE_DISCREPANCY_MAX_AGE_SECONDS = 24 * 3600  # Apply needs RIPE evidence at most this old
 CST_RIPE_REDUCTION_WORKFLOW = "RIPE_ALLOCATION_REDUCED"
+RIPE_RECONCILIATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ripe_reconciliation_runs (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  completed_at TEXT NOT NULL DEFAULT '',
+  ripe_rows INTEGER NOT NULL DEFAULT 0,
+  lir_rows INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  message TEXT NOT NULL DEFAULT '',
+  started_by TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ripe_reconciliation_rows (
+  run_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  category TEXT NOT NULL,
+  cidr TEXT NOT NULL,
+  confidence INTEGER NOT NULL DEFAULT 0,
+  search_text TEXT NOT NULL DEFAULT '',
+  row_json TEXT NOT NULL,
+  PRIMARY KEY (run_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_ripe_reconciliation_rows_category ON ripe_reconciliation_rows (run_id, category);
+"""
+
 RIPE_ALLOCATION_DISCREPANCY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cst_update_requests (
   resource_uuid TEXT PRIMARY KEY,
@@ -8449,6 +8481,151 @@ def query_ripe_report(payload: RipeReportRequest) -> RipeReportResponse:
         rows=rows,
         message=message,
     )
+
+class RipeReconciliationRun(BaseModel):
+    id: str
+    status: str
+    started_at: str
+    completed_at: str = ""
+    ripe_rows: int = 0
+    lir_rows: int = 0
+    summary: dict[str, int] = {}
+    message: str = ""
+
+
+class RipeReconciliationRow(BaseModel):
+    category: str
+    cidr: str
+    ripe_inetnum: str = ""
+    ripe_netname: str = ""
+    ripe_descr: str = ""
+    ripe_status: str = ""
+    ripe_last_modified: str = ""
+    local_cidr: str = ""
+    local_assignment_id: str = ""
+    local_customer: str = ""
+    local_target: str = ""
+    confidence: int = 0
+    matched_names: str = ""
+    differences: list[dict[str, str]] = []
+    note: str = ""
+
+
+class RipeReconciliationPage(BaseModel):
+    run: RipeReconciliationRun
+    total: int
+    rows: list[RipeReconciliationRow]
+
+
+RIPE_RECONCILIATION_ATTRIBUTES = ("netname", "descr", "status", "country", "admin-c", "tech-c", "mnt-by")
+
+
+def ripe_reconciliation_run_from_row(row: sqlite3.Row) -> RipeReconciliationRun:
+    data = dict(row)
+    summary = audit_json(str(data.pop("summary_json", "") or "{}"))
+    data.pop("started_by", None)
+    return RipeReconciliationRun(**data, summary=summary if isinstance(summary, dict) else {})
+
+
+def ripe_expected_attributes(maintainer: str) -> Callable[[dict], dict[str, str]]:
+    def expected(local: dict) -> dict[str, str]:
+        ripe_object = ripe_service.assignment_object(local["snapshot"], maintainer)
+        attributes = ripe_object["objects"]["object"][0]["attributes"]["attribute"]
+        return {item["name"]: str(item["value"]) for item in attributes if item["name"] in RIPE_RECONCILIATION_ATTRIBUTES}
+    return expected
+
+
+def run_ripe_reconciliation(run_id: str) -> None:
+    try:
+        with connect() as connection:
+            config_row = connection.execute("SELECT * FROM ripe_config WHERE id = 'default'").fetchone()
+            assignments = [assignment_from_row(row) for row in connection.execute("SELECT * FROM assignments").fetchall()]
+        if config_row is None:
+            raise HTTPException(status_code=404, detail="RIPE configuration not initialized")
+        ripe_rows, message = query_ripe_assignment_rows_by_maintainer(config_row)
+        if not ripe_rows or "failed" in message.lower() or "did not complete" in message.lower():
+            # Never report "everything is LIR only" because RIPE could not be read.
+            raise HTTPException(status_code=502, detail=f"RIPE assignments could not be read: {message}")
+        local = []
+        for assignment in assignments:
+            if not assignment_active_for_conflict(assignment):
+                continue
+            network = network_of(assignment)
+            if not network.is_global:
+                continue
+            local.append({
+                "id": assignment.id, "cidr": str(network), "start": int(network.network_address), "end": int(network.broadcast_address),
+                "customer_name": assignment.customer_name, "organization_name": assignment.organization_name,
+                "assignment_target_type": assignment.assignment_target_type, "status": assignment.status, "snapshot": assignment.model_dump(),
+            })
+        maintainer = ripe_config_from_row(config_row).default_maintainer or "ITC-NOC-MNT"
+        results = ripe_reconciliation.reconcile(ripe_rows, local, ripe_expected_attributes(maintainer))
+        summary = dict(Counter(item["category"] for item in results))
+        with connect() as connection:
+            connection.executemany(
+                "INSERT INTO ripe_reconciliation_rows (run_id, seq, category, cidr, confidence, search_text, row_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (run_id, index, item["category"], item["cidr"], int(item.get("confidence") or 0),
+                     " ".join(str(item.get(key) or "") for key in ("cidr", "local_cidr", "ripe_netname", "ripe_descr", "local_customer", "ripe_inetnum")).lower(),
+                     json.dumps(item, default=str))
+                    for index, item in enumerate(results)
+                ],
+            )
+            connection.execute(
+                "UPDATE ripe_reconciliation_runs SET status = 'COMPLETED', completed_at = ?, ripe_rows = ?, lir_rows = ?, summary_json = ?, message = ? WHERE id = ?",
+                (now_iso(), len(ripe_rows), len(local), json.dumps(summary), message, run_id),
+            )
+            record_audit(connection, "RIPE Reconciliation Completed", "ripe_reconciliation", run_id, "", json.dumps(summary))
+    except Exception as exc:
+        detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        with connect() as connection:
+            connection.execute("UPDATE ripe_reconciliation_runs SET status = 'FAILED', completed_at = ?, message = ? WHERE id = ?", (now_iso(), str(detail)[:2000], run_id))
+
+
+@app.post("/ripe/reconciliation/runs", response_model=RipeReconciliationRun, status_code=202)
+def start_ripe_reconciliation(background_tasks: BackgroundTasks) -> RipeReconciliationRun:
+    """RIPE Reconciliation job: RIPE inetnum assignments of the maintainer against local LIR assignments."""
+    with connect() as connection:
+        running = connection.execute("SELECT id FROM ripe_reconciliation_runs WHERE status = 'RUNNING'").fetchone()
+        if running is not None:
+            raise HTTPException(status_code=409, detail=f"Reconciliation {running['id']} is still running")
+        run_id = f"ripe-recon-{uuid4().hex[:10]}"
+        connection.execute("INSERT INTO ripe_reconciliation_runs (id, status, started_at, message) VALUES (?, 'RUNNING', ?, 'Reading RIPE assignments')", (run_id, now_iso()))
+        # Keep the last 10 runs.
+        old = [row["id"] for row in connection.execute("SELECT id FROM ripe_reconciliation_runs ORDER BY started_at DESC LIMIT -1 OFFSET 10").fetchall()]
+        for old_id in old:
+            connection.execute("DELETE FROM ripe_reconciliation_rows WHERE run_id = ?", (old_id,))
+            connection.execute("DELETE FROM ripe_reconciliation_runs WHERE id = ?", (old_id,))
+        row = connection.execute("SELECT * FROM ripe_reconciliation_runs WHERE id = ?", (run_id,)).fetchone()
+    background_tasks.add_task(run_ripe_reconciliation, run_id)
+    return ripe_reconciliation_run_from_row(row)
+
+
+@app.get("/ripe/reconciliation/runs", response_model=list[RipeReconciliationRun])
+def list_ripe_reconciliation_runs() -> list[RipeReconciliationRun]:
+    with connect() as connection:
+        return [ripe_reconciliation_run_from_row(row) for row in connection.execute("SELECT * FROM ripe_reconciliation_runs ORDER BY started_at DESC LIMIT 10").fetchall()]
+
+
+@app.get("/ripe/reconciliation/runs/{run_id}/rows", response_model=RipeReconciliationPage)
+def ripe_reconciliation_rows(run_id: str, category: str = "", search: str = "", offset: int = 0, limit: int = 200) -> RipeReconciliationPage:
+    with connect() as connection:
+        run_row = connection.execute("SELECT * FROM ripe_reconciliation_runs WHERE id = ?", (run_id,)).fetchone()
+        if run_row is None:
+            raise HTTPException(status_code=404, detail="Reconciliation run not found")
+        filters, params = ["run_id = ?"], [run_id]
+        if category:
+            filters.append("category = ?"); params.append(category)
+        if search.strip():
+            filters.append("search_text LIKE ?"); params.append(f"%{search.strip().lower()}%")
+        where = " AND ".join(filters)
+        total = connection.execute(f"SELECT COUNT(*) FROM ripe_reconciliation_rows WHERE {where}", params).fetchone()[0]
+        rows = connection.execute(
+            f"SELECT row_json FROM ripe_reconciliation_rows WHERE {where} ORDER BY seq LIMIT ? OFFSET ?",
+            (*params, max(1, min(limit, 20000)), max(0, offset)),
+        ).fetchall()
+    return RipeReconciliationPage(run=ripe_reconciliation_run_from_row(run_row), total=int(total or 0), rows=[RipeReconciliationRow(**json.loads(row["row_json"])) for row in rows])
+
 
 @app.get("/ripe/allocation-discrepancies", response_model=list[RipeAllocationDiscrepancy])
 def list_ripe_allocation_discrepancies() -> list[RipeAllocationDiscrepancy]:

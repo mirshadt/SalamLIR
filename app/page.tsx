@@ -115,6 +115,10 @@ import {
   editAssignment,
   getResourceHistory,
   getDashboardChanges,
+  getRipeReconciliationRows,
+  getRipeReconciliationRuns,
+  startRipeReconciliation,
+  type RipeReconciliationRow,
   type ChangeTotals,
   pushPendingCstJobs,
   removeAlreadyAppliedCstJobs,
@@ -193,6 +197,7 @@ type ViewKey =
   | "bulk"
   | "search"
   | "reports"
+  | "ripe-reconciliation"
   | "administration";
 
 type ResourceType = "LIR" | "Allocation" | "Subnet" | "IP Address";
@@ -407,6 +412,7 @@ const viewRoutes: Record<ViewKey, string> = {
   bulk: "/bulk-operations",
   search: "/global-search",
   reports: "/reporting",
+  "ripe-reconciliation": "/ripe-reconciliation",
   administration: "/administration"
 };
 
@@ -446,6 +452,8 @@ const routeAliases: Record<string, ViewKey> = {
   search: "search",
   reporting: "reports",
   reports: "reports",
+  ripereconciliation: "ripe-reconciliation",
+  "ripe-reconciliation": "ripe-reconciliation",
   administration: "administration",
   admin: "administration"
 };
@@ -2074,6 +2082,10 @@ ${errorMessage(error)}`
                 }}
               />
             ) : null}
+            {view === "ripe-reconciliation" ? <RipeReconciliation onOpenAssignment={(assignmentId) => {
+              const target = resources.find((resource) => resource.source && "customer_name" in resource.source && resource.source.id === assignmentId);
+              if (target) openResource(target);
+            }} /> : null}
             {view === "reports" ? (
               <Reporting
                 resources={resources}
@@ -2278,6 +2290,193 @@ function ThemeSelector({ theme, onTheme }: { theme: AppTheme; onTheme: (theme: A
     </div>
   );
 }
+const RIPE_RECON_CATEGORIES: Array<{ id: string; label: string; tone: "danger" | "warning" | "success" | "muted" | "default"; hint: string }> = [
+  { id: "NAME_MISMATCH", label: "Name mismatch", tone: "danger", hint: "Same subnet, different customer (confidence below 60)" },
+  { id: "NAME_REVIEW", label: "Name review", tone: "warning", hint: "Same subnet, probably the same customer (60–84)" },
+  { id: "ATTRIBUTE_DIFFERENCES", label: "Attribute differences", tone: "warning", hint: "Same customer; netname, descr, status, country, admin-c, tech-c or mnt-by differ" },
+  { id: "SIZE_MISMATCH", label: "Size mismatch", tone: "warning", hint: "RIPE and LIR cover the space with different subnet sizes" },
+  { id: "RIPE_ONLY", label: "RIPE only", tone: "default", hint: "inetnum in RIPE, no active LIR assignment" },
+  { id: "LIR_ONLY", label: "LIR only", tone: "default", hint: "Active public LIR assignment, no RIPE inetnum" },
+  { id: "MATCHED", label: "Matched", tone: "success", hint: "Same subnet, customer and attributes" },
+];
+const RIPE_RECON_PAGE = 200;
+
+function exportRipeReconciliation(runId: string, rows: RipeReconciliationRow[]) {
+  const headers = ["Category", "Subnet (RIPE)", "RIPE inetnum", "RIPE netname", "RIPE descr", "RIPE status", "LIR subnet", "LIR customer", "LIR assigned to", "Name confidence", "Matched names", "Attribute differences", "Note", "LIR assignment ID"];
+  const lines = rows.map((row) => [
+    row.category, row.cidr, row.ripe_inetnum, row.ripe_netname, row.ripe_descr, row.ripe_status, row.local_cidr, row.local_customer, row.local_target,
+    row.confidence ? String(row.confidence) : "", row.matched_names,
+    row.differences.map((item) => `${item.attribute}: RIPE "${item.ripe}" vs LIR "${item.lir}"`).join("; "), row.note, row.local_assignment_id,
+  ]);
+  downloadBlob(`ripe-reconciliation-${runId}-${today()}.csv`, "text/csv;charset=utf-8", buildSimpleCsv(headers, lines));
+}
+
+// RIPE Reconciliation job: ITC-NOC-MNT inetnum assignments in RIPE against local LIR assignments, per subnet.
+function RipeReconciliation({ embedded = false, onOpenAssignment }: { embedded?: boolean; onOpenAssignment?: (assignmentId: string) => void }) {
+  const queryClient = useQueryClient();
+  const [selectedRunId, setSelectedRunId] = useState("");
+  const [category, setCategory] = useState("");
+  const [search, setSearch] = useState("");
+  const [visible, setVisible] = useState(RIPE_RECON_PAGE);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState("");
+  const runsQuery = useQuery({
+    queryKey: ["ripe-reconciliation-runs"],
+    queryFn: getRipeReconciliationRuns,
+    refetchInterval: (query) => (query.state.data?.some((run) => run.status === "RUNNING") ? 4000 : false),
+  });
+  const runs = runsQuery.data ?? [];
+  const run = runs.find((item) => item.id === selectedRunId) ?? runs[0];
+  const rowsQuery = useQuery({
+    queryKey: ["ripe-reconciliation-rows", run?.id ?? "", run?.status ?? "", category, search, visible],
+    queryFn: () => getRipeReconciliationRows(run!.id, { category, search, offset: 0, limit: visible }),
+    enabled: Boolean(run && run.status === "COMPLETED"),
+  });
+  const start = async () => {
+    setStarting(true);
+    setError("");
+    try {
+      const created = await startRipeReconciliation();
+      setSelectedRunId(created.id);
+      await queryClient.invalidateQueries({ queryKey: ["ripe-reconciliation-runs"] });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setStarting(false);
+    }
+  };
+  const exportAll = async () => {
+    if (!run) return;
+    const all = await getRipeReconciliationRows(run.id, { category, search, offset: 0, limit: 20000 });
+    exportRipeReconciliation(run.id, all.rows);
+  };
+  const running = runs.some((item) => item.status === "RUNNING");
+  const rows = rowsQuery.data?.rows ?? [];
+  const total = rowsQuery.data?.total ?? 0;
+  const categoryInfo = (id: string) => RIPE_RECON_CATEGORIES.find((item) => item.id === id);
+  return (
+    <div className="grid gap-5">
+      {!embedded ? <PageTitle title="RIPE Reconciliation" description="RIPE inetnum assignments of maintainer ITC-NOC-MNT compared with local LIR assignments, per subnet. Customer names are matched with a fuzzy score (case, special characters, underscores and words like Co./Ltd. ignored); when the name matches, every RIPE attribute is compared with what the LIR would publish." /> : null}
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <CardTitle>RIPE Reconciliation job</CardTitle>
+              <CardDescription>The job reads all RIPE assignments of the maintainer once (this takes a while) and keeps its result; the last 10 runs are kept.</CardDescription>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void start()} disabled={starting || running}>
+                {starting || running ? <Loader2 className="h-4 w-4 animate-spin" /> : <GitMerge className="h-4 w-4" />}
+                {running ? "Reconciliation running…" : "Run reconciliation"}
+              </Button>
+              <Button variant="outline" onClick={() => void exportAll()} disabled={!run || run.status !== "COMPLETED"}>
+                <FileDown className="h-4 w-4" />
+                Export CSV
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="grid gap-3">
+          {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          {runs.length ? (
+            <label className="grid max-w-xl gap-1">
+              <span className="text-xs font-semibold text-muted-foreground">Run</span>
+              <Select
+                value={run?.id ?? ""}
+                values={runs.map((item) => item.id)}
+                labels={Object.fromEntries(runs.map((item) => [item.id, `${formatDateTime(item.started_at)} · ${item.status}${item.status === "COMPLETED" ? ` · RIPE ${item.ripe_rows} / LIR ${item.lir_rows}` : ""}`]))}
+                onChange={(value) => { setSelectedRunId(value); setVisible(RIPE_RECON_PAGE); }}
+              />
+            </label>
+          ) : <p className="text-sm text-muted-foreground">No reconciliation has run yet.</p>}
+          {run?.status === "RUNNING" ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> {run.message || "Reading RIPE assignments…"}</p> : null}
+          {run?.status === "FAILED" ? <p className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">Run failed: {run.message}</p> : null}
+          {run?.status === "COMPLETED" ? (
+            <>
+              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-7">
+                {RIPE_RECON_CATEGORIES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => { setCategory(category === item.id ? "" : item.id); setVisible(RIPE_RECON_PAGE); }}
+                    className={cn("rounded-md border p-3 text-left transition hover:bg-muted/40", category === item.id ? "border-primary bg-primary/10" : "bg-card")}
+                    title={item.hint}
+                    aria-pressed={category === item.id}
+                  >
+                    <p className="text-xs font-medium text-muted-foreground">{item.label}</p>
+                    <p className="text-xl font-semibold">{formatHosts(run.summary[item.id] ?? 0)}</p>
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input className="max-w-md" value={search} onChange={(event) => { setSearch(event.target.value); setVisible(RIPE_RECON_PAGE); }} placeholder="Search subnet, netname, descr or customer" />
+                <span className="text-xs text-muted-foreground">{category ? `${categoryInfo(category)?.label}: ` : ""}{formatHosts(total)} subnet(s){category ? "" : " · click a tile to filter"}</span>
+              </div>
+              <div className="max-h-[620px] overflow-auto rounded-md border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Result</TableHead>
+                      <TableHead>Subnet</TableHead>
+                      <TableHead>RIPE netname / descr</TableHead>
+                      <TableHead>LIR customer</TableHead>
+                      <TableHead>Name confidence</TableHead>
+                      <TableHead>Differences</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {rows.map((row, index) => (
+                      <TableRow key={`${row.cidr}-${row.local_assignment_id}-${index}`}>
+                        <TableCell><Badge variant={categoryInfo(row.category)?.tone ?? "default"}>{categoryInfo(row.category)?.label ?? row.category}</Badge></TableCell>
+                        <TableCell className="min-w-[170px]">
+                          <p className="font-semibold">{row.cidr}</p>
+                          {row.local_cidr && row.local_cidr !== row.cidr ? <p className="text-xs text-muted-foreground">LIR: {row.local_cidr}</p> : null}
+                        </TableCell>
+                        <TableCell className="min-w-[200px]">
+                          <p className="font-medium">{row.ripe_netname || "-"}</p>
+                          <p className="text-xs text-muted-foreground">{row.ripe_descr}</p>
+                        </TableCell>
+                        <TableCell className="min-w-[200px]">
+                          {row.local_assignment_id && onOpenAssignment ? (
+                            <button type="button" className="text-left font-medium text-sky-300 underline-offset-2 hover:underline" onClick={() => onOpenAssignment(row.local_assignment_id)}>{row.local_customer || "-"}</button>
+                          ) : <p className="font-medium">{row.local_customer || "-"}</p>}
+                          <p className="text-xs text-muted-foreground">{row.local_target}</p>
+                        </TableCell>
+                        <TableCell className="min-w-[130px]">
+                          {row.confidence ? (
+                            <div className="grid gap-1">
+                              <span className="font-semibold">{row.confidence}%</span>
+                              <span className="block h-1.5 w-24 rounded bg-muted"><span className={cn("block h-1.5 rounded", row.confidence >= 85 ? "bg-emerald-500" : row.confidence >= 60 ? "bg-amber-500" : "bg-red-500")} style={{ width: `${row.confidence}%` }} /></span>
+                              {row.matched_names ? <span className="text-xs text-muted-foreground">{row.matched_names}</span> : null}
+                            </div>
+                          ) : <span className="text-muted-foreground">-</span>}
+                        </TableCell>
+                        <TableCell className="min-w-[260px] text-xs">
+                          {row.differences.length ? row.differences.map((item) => (
+                            <p key={item.attribute}><span className="font-semibold">{item.attribute}</span>: RIPE “{item.ripe || "—"}” · LIR “{item.lir}”</p>
+                          )) : <span className="text-muted-foreground">{row.note}</span>}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                    {!rows.length && !rowsQuery.isLoading ? (
+                      <TableRow><TableCell colSpan={6} className="py-8 text-center text-sm text-muted-foreground">No subnets in this view.</TableCell></TableRow>
+                    ) : null}
+                  </TableBody>
+                </Table>
+              </div>
+              {rows.length < total ? (
+                <Button variant="outline" className="w-fit" onClick={() => setVisible((current) => current + RIPE_RECON_PAGE)} disabled={rowsQuery.isFetching}>
+                  Show more ({formatHosts(total - rows.length)} left)
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 type ChangePeriod = "today" | "yesterday" | "7d" | "30d" | "custom";
 
 function localDateText(value: Date) {
@@ -2479,6 +2678,7 @@ function ExecutiveDashboard({
     { title: "RIPE Discovery", detail: "Discover RIPE root pools maintained by Salam and sync them into the local LIR registry.", status: "Maintainer discovery", accent: "blue", icon: <Radar className="h-5 w-5" />, view: "registry", registryPanel: "lir-discovery" },
     { title: "RIPE Sync Worklist", detail: "Review pending RIPE create/delete work items, failures, and retry actions.", status: `${ripePending} pending or failed`, accent: ripePending ? "amber" : "green", icon: <ListTree className="h-5 w-5" />, view: "registry", registryPanel: "ripe-worklist" },
     { title: "Reporting", detail: "Run RIPE Assignment, CST/LIR registry, utilization, and subnet summary exports.", status: "CSV and XLSX exports", accent: "cyan", icon: <FileDown className="h-5 w-5" />, view: "reports" },
+    { title: "RIPE Reconciliation", detail: "Compare ITC-NOC-MNT inetnum assignments in RIPE with local LIR assignments per subnet: fuzzy customer-name match with confidence, then every RIPE attribute.", status: "Reconciliation job", accent: "blue", icon: <GitMerge className="h-5 w-5" />, view: "ripe-reconciliation" },
     { title: "CST Sync Monitor", detail: "Monitor transaction jobs, daily schedule, retries, batches, and ledger status.", status: `${cstPending} pending jobs`, accent: cstPending ? "violet" : "green", icon: <Network className="h-5 w-5" />, view: "registry", registryPanel: "cst-sync-monitor" },
     { title: "Integrity & Conflicts", detail: "Investigate overlaps, orphan resources, duplicates, and registry consistency issues.", status: `${criticalConflicts} issues`, accent: criticalConflicts ? "red" : "green", icon: <AlertTriangle className="h-5 w-5" />, view: "integrity" },
     { title: "Bulk Operations", detail: "Import assignment migration CSVs, review CST readiness, and export row-level error or warning reports.", status: "Admin import tools", accent: "blue", icon: <Upload className="h-5 w-5" />, view: "bulk", adminOnly: true },
@@ -5554,7 +5754,7 @@ function Reporting({
   onRunRipeReport: () => void;
   onClearRipeReport: () => void;
 }) {
-  const [activeReport, setActiveReport] = useState<"pool-summary" | "local-allocated-pool-utilization" | "active-assignments" | "cst-lir" | "resource-utilization" | "ripe-allocation" | "deleted-assignments" | null>(null);
+  const [activeReport, setActiveReport] = useState<"pool-summary" | "local-allocated-pool-utilization" | "active-assignments" | "cst-lir" | "resource-utilization" | "ripe-allocation" | "ripe-reconciliation" | "deleted-assignments" | null>(null);
   const [deletedFilters, setDeletedFilters] = useState<Record<string, string>>({});
   const [deletedDateFrom, setDeletedDateFrom] = useState("");
   const [deletedDateTo, setDeletedDateTo] = useState("");
@@ -5673,6 +5873,7 @@ function Reporting({
     { id: "resource-utilization", activeId: "resource-utilization" as const, name: "All IPs Report", scope: `${filteredAllIpRows.length} of ${utilizationRows.length} assigned and unassigned IP rows`, status: "Available" },
     { id: "cst-lir", activeId: "cst-lir" as const, name: "CST/LIR Registry Report", scope: `${registryRows.length} CIDRs`, status: "Available" },
     { id: "ripe-assignment", activeId: "ripe-allocation" as const, name: "RIPE Assignment Report", scope: "Maintainer ITC-NOC-MNT inetnum assignments", status: "Available" },
+    { id: "ripe-reconciliation", activeId: "ripe-reconciliation" as const, name: "RIPE Reconciliation", scope: "ITC-NOC-MNT inetnum assignments vs local LIR, per subnet, with name confidence", status: "Available" },
     { id: "deleted-assignments", activeId: "deleted-assignments" as const, name: "Deleted Assignments Report", scope: deletedAssignmentsQuery.isLoading ? "Loading..." : `${deletedRows.length} deleted assignments (released, expired, removed, replaced, duplicates)`, status: "Available" },
     { id: "reservations", name: "Reservation Report", scope: `${resources.filter((item) => item.administrativeStatus === "RESERVED").length} reservations`, status: "Planned" },
     { id: "fragmentation", name: "Fragmentation Report", scope: `${resources.filter((item) => item.administrativeStatus === "AVAILABLE").length} available subnets`, status: "Planned" },
@@ -5721,6 +5922,12 @@ function Reporting({
           </Table>
         </CardContent>
       </Card>
+      ) : null}
+      {activeReport === "ripe-reconciliation" ? (
+        <div className="grid gap-3">
+          <Button variant="outline" className="w-fit" onClick={() => setActiveReport(null)}>Back to Reports</Button>
+          <RipeReconciliation embedded />
+        </div>
       ) : null}
       {activeReport === "ripe-allocation" ? (
         <Card>
