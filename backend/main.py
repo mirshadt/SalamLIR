@@ -4647,23 +4647,46 @@ def update_existing_cst_job_result(
         )
 
 
-def retry_cst_send_jobs_batch(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False) -> list[CstSyncJob] | None:
+# UpdateLIR in bulk: when every job pushed together is an UpdateLIR and there are more than this many,
+# they are sent to CST grouped, up to CST_UPDATE_BULK_MAX records per UpdateLIRData request.
+CST_UPDATE_BULK_MIN = 50
+CST_UPDATE_BULK_MAX = 200
+
+
+def cst_update_bulk_applies(rows: list[sqlite3.Row]) -> bool:
+    return len(rows) > CST_UPDATE_BULK_MIN and all(str(row["operation"]) == "UPDATE" for row in rows)
+
+
+def cst_group_size(operation: str, send_payload_batch_size: int, update_bulk: bool) -> int:
+    if operation == "SEND":
+        return send_payload_batch_size
+    if operation == "UPDATE" and update_bulk:
+        return CST_UPDATE_BULK_MAX
+    return 1
+
+
+def retry_cst_send_jobs_batch(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False, operation: str = "SEND") -> list[CstSyncJob] | None:
+    """Several SendLIR (or UpdateLIR) jobs in one CST request: one data array, results per Transaction ID."""
     if len(job_rows) < 2:
         return None
     config = ensure_cst_config(connection)
-    if cst_send_payload_batch_size(config) < 2:
+    if operation == "SEND" and cst_send_payload_batch_size(config) < 2:
         return None
     entries: list[tuple[CstSyncJob, ResourceRecord, dict]] = []
     for row in job_rows:
         job = cst_job_from_row(row)
-        if job.operation != "SEND" or cst_job_waiting_for_prior_delete(connection, job):
+        if job.operation != operation or cst_job_waiting_for_prior_delete(connection, job):
             return None
+        if operation == "UPDATE" and str(job.depends_on_job_id or ""):
+            return None  # chain steps (partial reassignment) keep their own order
         resource_row = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (job.resource_uuid,)).fetchone()
         if resource_row is None:
             return None
         resource = resource_from_row(resource_row)
-        payload = cst_payload_for_resource(resource, "SEND", job.transaction_id, job.batch_id)
-        quality_issues = [*cst_resource_integrity_issues(connection, resource), *cst_data_quality_issues(resource, "SEND", payload)]
+        if resource.cidr != job.cidr:
+            return None
+        payload = cst_payload_for_resource(resource, operation, job.transaction_id, job.batch_id)
+        quality_issues = [*cst_resource_integrity_issues(connection, resource), *cst_data_quality_issues(resource, operation, payload)]
         if quality_issues:
             return None
         entries.append((job, resource, payload))
@@ -4671,15 +4694,16 @@ def retry_cst_send_jobs_batch(connection: sqlite3.Connection, job_rows: list[sql
     if len(provider_ids) > 1:
         return None
     if not force_api_override:
-        if not config.enabled or not cst_operation_enabled(config, "SEND"):
+        if not config.enabled or not cst_operation_enabled(config, operation):
             return None
     try:
         combined_payload = cst_combined_send_payload([(resource, job.transaction_id, payload) for job, resource, payload in entries])
         with CST_API_CALL_LOCK:
-            status, last_error, response = execute_cst_real_api_job(connection, config, entries[0][1], "SEND", combined_payload, entries[0][0].transaction_id)
+            status, last_error, response = execute_cst_real_api_job(connection, config, entries[0][1], operation, combined_payload, entries[0][0].transaction_id)
         response = {
             **response,
             "sendPayloadBatchSize": len(entries),
+            "payloadBatchOperation": operation,
             "sendPayloadTransactionIds": [job.transaction_id for job, _resource, _payload in entries],
         }
     except HTTPException as exc:
@@ -4722,7 +4746,9 @@ def retry_cst_send_jobs_batch(connection: sqlite3.Connection, job_rows: list[sql
 
 
 def retry_cst_jobs(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False) -> list[CstSyncJob]:
-    batched_send_jobs = retry_cst_send_jobs_batch(connection, job_rows, force_api_override=force_api_override)
+    operations = {str(row["operation"]) for row in job_rows}
+    batch_operation = next(iter(operations)) if len(operations) == 1 and operations <= {"SEND", "UPDATE"} else ""
+    batched_send_jobs = retry_cst_send_jobs_batch(connection, job_rows, force_api_override=force_api_override, operation=batch_operation) if batch_operation else None
     if batched_send_jobs is not None:
         return batched_send_jobs
     updated_jobs: list[CstSyncJob] = []
@@ -10265,16 +10291,18 @@ def process_cst_batch_pending_jobs(connection: sqlite3.Connection, batch_id: str
     config = ensure_cst_config(connection)
     rate_delay_seconds = cst_rate_limit_delay_seconds(config)
     send_payload_batch_size = cst_send_payload_batch_size(config)
+    update_bulk = cst_update_bulk_applies(rows)
     index = 0
     while index < len(rows):
         row = rows[index]
         job = cst_job_from_row(row)
-        if job.operation == "SEND" and send_payload_batch_size > 1:
+        group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+        if job.operation in {"SEND", "UPDATE"} and group_size > 1:
             send_rows: list[sqlite3.Row] = []
             provider_id = ""
-            while index < len(rows) and len(send_rows) < send_payload_batch_size:
+            while index < len(rows) and len(send_rows) < group_size:
                 candidate = cst_job_from_row(rows[index])
-                if candidate.operation != "SEND":
+                if candidate.operation != job.operation:
                     break
                 resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                 candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10601,6 +10629,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
     hourly_request_limit = 0
     rate_delay_seconds = 0.0
     send_payload_batch_size = 1
+    update_bulk = False
     try:
         with connect() as connection:
             recover_stale_running_cst_jobs(connection, CST_STALE_RUNNING_DURING_PUSH_SECONDS)
@@ -10628,16 +10657,18 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
                 (effective_limit,),
             ).fetchall()
             requested_jobs = len(rows)
+            update_bulk = cst_update_bulk_applies(rows)
             index = 0
             while index < len(rows):
                 row = rows[index]
                 job = cst_job_from_row(row)
-                if job.operation == "SEND" and send_payload_batch_size > 1:
+                group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+                if job.operation in {"SEND", "UPDATE"} and group_size > 1:
                     send_rows: list[sqlite3.Row] = []
                     provider_id = ""
-                    while index < len(rows) and len(send_rows) < send_payload_batch_size:
+                    while index < len(rows) and len(send_rows) < group_size:
                         candidate = cst_job_from_row(rows[index])
-                        if candidate.operation != "SEND":
+                        if candidate.operation != job.operation:
                             break
                         resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                         candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10681,7 +10712,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
         failed_jobs=failed_jobs,
         pending_jobs=pending_jobs,
         not_required_jobs=not_required_jobs,
-        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. Hourly limit: {hourly_request_limit}.",
+        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (all UpdateLIR, more than " + str(CST_UPDATE_BULK_MIN) + ")" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
         effective_limit=effective_limit,
         batch_size_limit=batch_size_limit,
         send_payload_batch_size=send_payload_batch_size,
