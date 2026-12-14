@@ -82,6 +82,25 @@ class CstUpdateBulkTest(unittest.TestCase):
         self.assertIn(("UPDATE", 1), self.requests)
         self.assertIn(("UPDATE", 59), self.requests)
 
+    def test_one_bad_record_does_not_stop_the_group(self):
+        self.queue_updates(80)
+        original = app.cst_data_quality_issues
+        def issues(resource, operation, payload):
+            return ["regionId is required"] if operation == "UPDATE" and resource.cidr == "87.101.0.0/30" else original(resource, operation, payload)
+        self.addCleanup(setattr, app, "cst_data_quality_issues", original)
+        app.cst_data_quality_issues = issues
+        result = self.push()
+        self.assertIn(("UPDATE", 79), self.requests, "the other 79 still go in one request")
+        self.assertEqual(result.success_jobs, 79)
+        self.assertEqual(result.pending_jobs, 1, "the bad record waits with its reason")
+
+    def test_daily_sync_style_call_never_builds_one_huge_request(self):
+        self.queue_updates(260)
+        with app.connect() as connection:
+            rows = connection.execute("SELECT * FROM cst_sync_jobs WHERE status = 'PENDING' ORDER BY sequence_no").fetchall()
+            app.retry_cst_jobs(connection, rows)
+        self.assertTrue(all(size == 1 for _operation, size in self.requests))
+
 
 if __name__ == "__main__":
     unittest.main()
