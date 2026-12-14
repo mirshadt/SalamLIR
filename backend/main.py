@@ -378,6 +378,9 @@ class AssignmentEdit(BaseModel):
     # When the change does not alter what CST receives (e.g. notes, order number, approvals), do not list
     # an UpdateLIR in Create Migration Job.
     skip_cst_if_unchanged: bool = False
+    # The Siebel row the user chose in Edit Assignment (a match's assignment fields). Its editable fields may be
+    # in changes; its Siebel metadata (payload hash and JSON) is stored so the record shows where the data came from.
+    siebel_row: dict[str, str] | None = None
 
 
 class AssignmentEditResult(BaseModel):
@@ -12794,13 +12797,37 @@ def assignment_edit_cst_preview(assignment: Assignment, changes: dict[str, str],
 def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEditResult:
     """Edit an assignment's data (never its subnet). Saved locally only: CST and RIPE follow their normal
     processes (Create Migration Job / waiting jobs; RIPE Sync Worklist)."""
-    unknown = sorted(set(payload.changes) - ASSIGNMENT_EDITABLE_FIELDS)
+    siebel_row = {key: str(value or "") for key, value in (payload.siebel_row or {}).items()}
+    # Fields a chosen Siebel row carries but that are never edited (type, Siebel metadata) are dropped, not refused.
+    unknown = sorted(set(payload.changes) - ASSIGNMENT_EDITABLE_FIELDS - set(siebel_row))
     if unknown:
         raise HTTPException(status_code=400, detail=f"These fields cannot be edited: {', '.join(unknown)}")
     before = find_assignment(assignment_id)
-    changes = {field: value.strip() for field, value in payload.changes.items() if value.strip() != str(getattr(before, field, "") or "")}
-    if not changes:
+    changes = {
+        field: value.strip()
+        for field, value in payload.changes.items()
+        if field in ASSIGNMENT_EDITABLE_FIELDS and value.strip() != str(getattr(before, field, "") or "")
+    }
+    siebel_metadata: dict[str, str] = {}
+    if siebel_row and siebel_row.get("siebel_payload_hash") and siebel_row.get("siebel_payload_hash") != before.siebel_payload_hash:
+        synced_at = now_iso()
+        siebel_metadata = {
+            "siebel_payload_hash": siebel_row["siebel_payload_hash"],
+            "siebel_payload_json": siebel_row.get("siebel_payload_json", ""),
+            "siebel_last_sync_at": synced_at,
+            "siebel_last_checked_at": synced_at,
+        }
+    if not changes and not siebel_metadata:
         return AssignmentEditResult(assignment=before, message="Nothing changed")
+    if not changes:
+        with connect() as connection:
+            connection.execute(
+                "UPDATE assignments SET siebel_payload_hash = :siebel_payload_hash, siebel_payload_json = :siebel_payload_json, "
+                "siebel_last_sync_at = :siebel_last_sync_at, siebel_last_checked_at = :siebel_last_checked_at WHERE id = :assignment_id",
+                {**siebel_metadata, "assignment_id": assignment_id},
+            )
+            record_audit(connection, "Assignment Siebel Row Selected", "assignment", assignment_id, before.siebel_payload_hash, siebel_metadata["siebel_payload_hash"])
+        return AssignmentEditResult(assignment=find_assignment(assignment_id), message=f"{before.cidr}: Siebel row recorded; its data matches the assignment, nothing else changed.")
     if before.status == "Retiring":
         raise HTTPException(status_code=409, detail=f"{before.cidr} is being released; it cannot be edited")
     if "assignment_date" in changes:
@@ -12813,8 +12840,9 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
         if resource is not None and connection.execute("SELECT 1 FROM cst_sync_jobs WHERE resource_uuid = ? AND status = 'RUNNING' LIMIT 1", (resource.resource_uuid,)).fetchone():
             raise HTTPException(status_code=409, detail=f"A CST job for {before.cidr} is running; edit it when it has finished")
         cst_before = cst_edit_fingerprint(resource)
-        set_sql = ", ".join(f"{field} = :{field}" for field in changes)
-        connection.execute(f"UPDATE assignments SET {set_sql} WHERE id = :assignment_id", {**changes, "assignment_id": assignment_id})
+        stored = {**changes, **siebel_metadata}
+        set_sql = ", ".join(f"{field} = :{field}" for field in stored)
+        connection.execute(f"UPDATE assignments SET {set_sql} WHERE id = :assignment_id", {**stored, "assignment_id": assignment_id})
         after = assignment_from_row(connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone())
 
         # RIPE: an object RIPE already holds is replaced when what it shows (netname, descr) changed.
@@ -12864,7 +12892,7 @@ def edit_assignment(assignment_id: str, payload: AssignmentEdit) -> AssignmentEd
         record_audit(
             connection, "Assignment Edited", "assignment", assignment_id,
             json.dumps({field: str(getattr(before, field, "") or "") for field in changes}),
-            json.dumps({"changes": changes, "cst": cst_note, "ripe": ripe_note}),
+            json.dumps({"changes": changes, "cst": cst_note, "ripe": ripe_note, **({"siebel_row": siebel_metadata["siebel_payload_hash"]} if siebel_metadata else {})}),
         )
         result = assignment_from_row(connection.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone())
     return AssignmentEditResult(

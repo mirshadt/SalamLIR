@@ -1766,9 +1766,9 @@ function RegistryWorkspace({ theme, onTheme, onLogout }: { theme: AppTheme; onTh
                     })
                   });
                 }}
-                onEditAssignment={async (assignmentId, changes, skipCstIfUnchanged) => {
+                onEditAssignment={async (assignmentId, changes, skipCstIfUnchanged, siebelRow) => {
                   try {
-                    const result = await editAssignment(assignmentId, changes, skipCstIfUnchanged);
+                    const result = await editAssignment(assignmentId, changes, skipCstIfUnchanged, siebelRow);
                     setNotice({ title: result.changed_fields.length ? "Assignment Updated" : "No Changes", detail: result.message });
                     refresh();
                     return true;
@@ -3542,7 +3542,7 @@ function ResourceSummary({
   onRelease: (resource: ManagedResource) => void;
   onRetire: (resource: ManagedResource) => void;
   onDeleteRetired: (resource: ManagedResource) => void;
-  onEditAssignment: (assignmentId: string, changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<boolean>;
+  onEditAssignment: (assignmentId: string, changes: Record<string, string>, skipCstIfUnchanged: boolean, siebelRow?: Record<string, string>) => Promise<boolean>;
 }) {
   const [editingId, setEditingId] = useState("");
   useEffect(() => setEditingId(""), [resource?.id]);
@@ -3610,8 +3610,8 @@ function ResourceSummary({
           key={assignment.id}
           assignment={assignment}
           onCancel={() => setEditingId("")}
-          onSave={async (changes, skipCstIfUnchanged) => {
-            if (await onEditAssignment(assignment.id, changes, skipCstIfUnchanged)) setEditingId("");
+          onSave={async (changes, skipCstIfUnchanged, siebelRow) => {
+            if (await onEditAssignment(assignment.id, changes, skipCstIfUnchanged, siebelRow)) setEditingId("");
           }}
         />
       ) : null}
@@ -4570,27 +4570,81 @@ function assignmentEditGroups(target: string): Array<{ title: string; fields: As
   }));
 }
 
+// Siebel row fields that describe the row itself, not the assignment: never copied into the edit form.
+const SIEBEL_ROW_METADATA_KEYS = new Set(["assignment_target_type", "siebel_last_sync_at", "siebel_last_checked_at", "siebel_payload_hash", "siebel_payload_json"]);
+
+function siebelRowFormValues(match: SiebelLookupMatch, typedServiceId: string) {
+  const values: Record<string, string> = {};
+  for (const [key, value] of Object.entries(match.assignment)) {
+    if (!SIEBEL_ROW_METADATA_KEYS.has(key) && String(value ?? "").trim()) values[key] = String(value);
+  }
+  values.service_id = match.assignment.service_id || match.service_id || typedServiceId;
+  return values;
+}
+
 function AssignmentEditCard({
   assignment,
   onSave,
   onCancel
 }: {
   assignment: Assignment;
-  onSave: (changes: Record<string, string>, skipCstIfUnchanged: boolean) => Promise<void>;
+  onSave: (changes: Record<string, string>, skipCstIfUnchanged: boolean, siebelRow?: Record<string, string>) => Promise<void>;
   onCancel: () => void;
 }) {
   const original = assignment as unknown as Record<string, unknown>;
   const [draft, setDraft] = useState<Record<string, unknown>>(() => ({ ...original }));
   const [saving, setSaving] = useState(false);
   const [skipCst, setSkipCst] = useState(false);
+  const [siebelMatches, setSiebelMatches] = useState<SiebelLookupMatch[]>([]);
+  const [siebelQuerying, setSiebelQuerying] = useState(false);
+  const [siebelMessage, setSiebelMessage] = useState("");
+  const [chosenRow, setChosenRow] = useState<SiebelLookupMatch | null>(null);
+  const business = assignment.assignment_target_type === "business_customer";
   const groups = useMemo(() => assignmentEditGroups(assignment.assignment_target_type), [assignment.assignment_target_type]);
+  // Fields shown in the form, plus those the chosen Siebel row fills that have no field of their own.
+  const comparedKeys = Array.from(new Set([
+    ...groups.flatMap((group) => group.fields.map((field) => String(field.key))),
+    ...(chosenRow ? Object.keys(siebelRowFormValues(chosenRow, "")) : []),
+  ]));
   const changes = Object.fromEntries(
-    groups
-      .flatMap((group) => group.fields.map((field) => String(field.key)))
+    comparedKeys
       .filter((key) => String(draft[key] ?? "").trim() !== String(original[key] ?? "").trim())
       .map((key) => [key, String(draft[key] ?? "")])
   );
   const changedCount = Object.keys(changes).length;
+  const serviceId = String(draft.service_id ?? "");
+  const choosing = siebelMatches.length > 1 && !chosenRow;
+  const applyRow = (match: SiebelLookupMatch) => {
+    setChosenRow(match);
+    setDraft((current) => ({ ...current, ...siebelRowFormValues(match, serviceId) }));
+  };
+  const querySiebel = async () => {
+    const wanted = serviceId.trim();
+    if (!wanted) return;
+    setSiebelMatches([]);
+    setChosenRow(null);
+    setSiebelMessage("");
+    setSiebelQuerying(true);
+    try {
+      const { data } = await api.post<SiebelLookupResponse>("/siebel/business-customer", { service_id: wanted });
+      if (!data.found) {
+        setSiebelMessage(`${data.message || `No Siebel details found for service ID ${wanted}.`} The form was not changed.`);
+        return;
+      }
+      const matches = data.matches?.length ? data.matches : [{ service_id: data.service_id, order_number: data.order_number, assignment: data.assignment, raw: data.raw }];
+      setSiebelMatches(matches);
+      if (matches.length === 1) {
+        applyRow(matches[0]);
+        setSiebelMessage(`Details from Siebel for service ID ${wanted} were filled in. Check them and Save.`);
+      } else {
+        setSiebelMessage(`${matches.length}${data.truncated ? "+" : ""} Siebel rows match service ID ${wanted}. Choose one to fill in the details.`);
+      }
+    } catch (error) {
+      setSiebelMessage(`Siebel lookup failed: ${errorMessage(error)}`);
+    } finally {
+      setSiebelQuerying(false);
+    }
+  };
   return (
     <Card>
       <CardHeader>
@@ -4600,6 +4654,57 @@ function AssignmentEditCard({
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
+        {business ? (
+          <div className="grid gap-3 rounded-md border bg-background/40 p-3 md:grid-cols-[minmax(0,1fr)_auto]">
+            <div className="md:col-span-2">
+              <p className="text-sm font-semibold">Reload from Siebel</p>
+              <p className="text-xs text-muted-foreground">Query Siebel by service ID to refill the customer, service and contact details. Fields the chosen row has replace the current values; you can still change them before saving.</p>
+            </div>
+            <label className="grid gap-1">
+              <span className="text-xs font-medium text-muted-foreground">BSS service ID</span>
+              <Input
+                value={serviceId}
+                onChange={(event) => {
+                  setDraft((current) => ({ ...current, service_id: event.target.value }));
+                  setSiebelMatches([]);
+                  setChosenRow(null);
+                  setSiebelMessage("");
+                }}
+                placeholder="Service ID"
+              />
+            </label>
+            <Button variant="secondary" className="self-end" onClick={() => void querySiebel()} disabled={!serviceId.trim() || siebelQuerying || saving} aria-busy={siebelQuerying}>
+              {siebelQuerying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              {siebelQuerying ? "Querying Siebel…" : "Query Siebel"}
+            </Button>
+            {siebelQuerying ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground md:col-span-2" role="status">
+                <span className="relative h-1 flex-1 overflow-hidden rounded bg-muted">
+                  <span className="absolute inset-y-0 left-0 w-1/3 animate-pulse rounded bg-primary" />
+                </span>
+                Looking up service ID {serviceId} in Siebel…
+              </div>
+            ) : null}
+            {siebelMatches.length > 1 ? (
+              <label className="grid gap-1 md:col-span-2">
+                <span className="text-xs font-medium text-muted-foreground">{siebelMatches.length} Siebel rows match: choose one</span>
+                <Select
+                  value={chosenRow ? String(siebelMatches.indexOf(chosenRow)) : ""}
+                  values={["", ...siebelMatches.map((_match, index) => String(index))]}
+                  labels={{ "": "Choose a Siebel row…", ...Object.fromEntries(siebelMatches.map((match, index) => [String(index), siebelMatchLabel(match)])) }}
+                  onChange={(index) => {
+                    const match = siebelMatches[Number(index)];
+                    if (index !== "" && match) {
+                      applyRow(match);
+                      setSiebelMessage(`Details from the chosen Siebel row were filled in. Check them and Save.`);
+                    }
+                  }}
+                />
+              </label>
+            ) : null}
+            {siebelMessage ? <p className="text-xs text-muted-foreground md:col-span-2" role="status">{siebelMessage}</p> : null}
+          </div>
+        ) : null}
         {groups.map((group) => (
           <AssignmentFieldGroup
             key={group.title}
@@ -4614,14 +4719,16 @@ function AssignmentEditCard({
             <input type="checkbox" checked={skipCst} onChange={(event) => setSkipCst(event.target.checked)} className="h-4 w-4 accent-[hsl(var(--primary))]" />
             Skip CST when CST data does not change (e.g. order number, notes)
           </label>
-          <span className="text-xs text-muted-foreground">{changedCount ? `${changedCount} field(s) changed: ${Object.keys(changes).join(", ")}` : "No changes yet"}</span>
+          <span className="text-xs text-muted-foreground">
+            {choosing ? "Choose a Siebel row or change the service ID" : changedCount ? `${changedCount} field(s) changed: ${Object.keys(changes).join(", ")}` : chosenRow ? "The Siebel row matches the current data" : "No changes yet"}
+          </span>
           <Button variant="outline" onClick={onCancel} disabled={saving}>Cancel</Button>
           <Button
-            disabled={!changedCount || saving}
+            disabled={(!changedCount && !chosenRow) || choosing || saving || siebelQuerying}
             onClick={async () => {
               setSaving(true);
               try {
-                await onSave(changes, skipCst);
+                await onSave(changes, skipCst, chosenRow ? Object.fromEntries(Object.entries(chosenRow.assignment).map(([key, value]) => [key, String(value ?? "")])) : undefined);
               } finally {
                 setSaving(false);
               }
