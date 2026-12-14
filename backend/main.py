@@ -1941,8 +1941,24 @@ def find_resource_by_cidr(connection: sqlite3.Connection, cidr: str) -> Resource
     return resource_from_row(row) if row else None
 
 
+def active_assignment_resource_for_cidr(connection: sqlite3.Connection, cidr: str) -> ResourceRecord | None:
+    """The resource of an active assignment that covers exactly this CIDR (e.g. a whole pool assigned)."""
+    row = connection.execute(
+        """SELECT r.* FROM ip_resources r JOIN assignments a ON r.source_entity_type = 'assignment' AND r.source_entity_id = a.id
+           WHERE r.cidr = ? AND r.status != 'RETIRED' AND LOWER(COALESCE(a.status, '')) NOT IN ('retiring', 'retired') LIMIT 1""",
+        (cidr,),
+    ).fetchone()
+    return resource_from_row(row) if row else None
+
+
 def sync_pool_resource(connection: sqlite3.Connection, pool: Pool) -> ResourceRecord:
     existing = find_resource_by_source(connection, "pool", pool.id) or find_resource_by_cidr(connection, pool.cidr)
+    if existing is not None and existing.source_entity_type == "assignment":
+        # The whole pool is assigned: one record per CIDR, and it is the assignment's (CST receives the
+        # assignment, e.g. as an UpdateLIR of the record it holds). The pool stays in the pool list.
+        held = active_assignment_resource_for_cidr(connection, str(normalize_network(pool.cidr)))
+        if held is not None:
+            return held
     resource = resource_record_for_pool(pool, existing)
     upsert_resource_record(connection, resource)
     return resource
@@ -1972,7 +1988,27 @@ def sync_normalized_inventory(connection: sqlite3.Connection) -> None:
         sync_assignment_resource(connection, assignment_from_row(row))
 
 
+def repair_assignments_without_resource(connection: sqlite3.Connection) -> int:
+    """Active assignments whose record was taken back by their pool (same CIDR) get it again."""
+    repaired = 0
+    rows = connection.execute(
+        """SELECT a.* FROM assignments a
+           WHERE LOWER(COALESCE(a.status, '')) NOT IN ('retiring', 'retired')
+             AND NOT EXISTS (SELECT 1 FROM ip_resources r WHERE r.source_entity_type = 'assignment' AND r.source_entity_id = a.id)
+             AND EXISTS (SELECT 1 FROM ip_resources p WHERE p.source_entity_type = 'pool' AND p.cidr = a.cidr)"""
+    ).fetchall()
+    for row in rows:
+        assignment = assignment_from_row(row)
+        if not assignment_active_for_conflict(assignment):
+            continue
+        sync_assignment_resource(connection, assignment)
+        record_audit(connection, "Assignment Record Restored", "assignment", assignment.id, "", f"{assignment.cidr}: the pool of the same CIDR had taken its record")
+        repaired += 1
+    return repaired
+
+
 def sync_allocated_pool_resources(connection: sqlite3.Connection) -> int:
+    repair_assignments_without_resource(connection)
     updated = 0
     for row in connection.execute("SELECT * FROM pools").fetchall():
         pool = pool_from_row(row)

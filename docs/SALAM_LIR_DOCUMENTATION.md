@@ -154,6 +154,8 @@ Selecting by **start and end IP** accepts any range inside available subnets. A 
 
 Individual customer details ask for **accessTechnology** and **regionId** (a CST region list), the two attributes CST receives for an Individual record; Create Assignment stays disabled until both are chosen. Switching the target from Business to Individual or Internal clears the pending-BSS placeholders (customer, region, service description and so on) instead of carrying them over.
 
+**A whole pool assigned** (assignment CIDR equal to the pool CIDR): the subnet has one inventory record, the assignment's; the pool stays in the pool list. If CST already holds the pool's record (as Unassigned), Create Migration Job offers the assignment as an UpdateLIR of that record (same Transaction ID). Records the pool had taken back from such an assignment are restored at API start and when Create Migration Job opens.
+
 ### 8.2.1 Loading New IP Assignments in Bulk
 
 Template: **Bulk Operations > Bulk Import: Assignments / Reservations > Download Template** (same file as `scripts/templates/new_ip_assignment_iptool_template.csv`). It is the IP Tool export layout plus optional columns that make each row ready for CST without a Siebel export: `CR Number`, `Unified Number`, `Contact Name`, `Mobile Number`, `Email`, `ID Number`, `City`, `Region`, `Assignment Date` (defaults to today).
