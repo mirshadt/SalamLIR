@@ -10746,6 +10746,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
     finally:
         CST_PENDING_PUSH_LOCK.release()
     completed_at = now_iso()
+    update_bulk_note = f" (more than {CST_UPDATE_BULK_MIN} UpdateLIRs in this push)" if update_bulk else ""
     success_jobs = sum(1 for job in processed_jobs if job.status == "SUCCESS")
     failed_jobs = sum(1 for job in processed_jobs if job.status == "FAILED")
     pending_jobs = sum(1 for job in processed_jobs if job.status == "PENDING")
@@ -10760,7 +10761,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
         failed_jobs=failed_jobs,
         pending_jobs=pending_jobs,
         not_required_jobs=not_required_jobs,
-        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (more than " + str(CST_UPDATE_BULK_MIN) + " UpdateLIRs in this push)" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
+        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{update_bulk_note}. Hourly limit: {hourly_request_limit}.",
         effective_limit=effective_limit,
         batch_size_limit=batch_size_limit,
         send_payload_batch_size=send_payload_batch_size,
