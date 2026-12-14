@@ -160,5 +160,41 @@ class AssignmentEditTest(unittest.TestCase):
         self.assertEqual(self.edit(customer_name="Alpha").message, "Nothing changed")
 
 
+
+class AssignmentEditSiebelRowTest(unittest.TestCase):
+    """Edit Assignment: details reloaded from a chosen Siebel row."""
+
+    setUp = AssignmentEditTest.setUp
+    tearDown = AssignmentEditTest.tearDown
+    edit = AssignmentEditTest.edit
+
+    def siebel_row(self, **fields):
+        raw = {"SERVICE_ID": "SVC-B", "ACCOUNT_NAME": fields.get("customer_name", "Beta Co")}
+        row = app.assignment_patch_from_siebel_row(raw, "SVC-B")
+        row.update(fields)
+        return {key: str(value) for key, value in row.items()}
+
+    def test_chosen_row_saves_its_fields_and_metadata(self):
+        row = self.siebel_row(customer_name="Beta Co", organization_id="7001649289")
+        changes = {key: row[key] for key in ("service_id", "customer_name", "organization_id", "assignment_target_type", "siebel_payload_json") if key in row}
+        result = app.edit_assignment(self.assignment_id, app.AssignmentEdit(changes=changes, siebel_row=row))
+        saved = result.assignment
+        self.assertEqual(saved.customer_name, "Beta Co")
+        self.assertEqual(saved.organization_id, "7001649289")
+        self.assertEqual(saved.service_id, "SVC-B")
+        self.assertEqual(saved.siebel_payload_hash, row["siebel_payload_hash"])
+        self.assertEqual(saved.assignment_target_type, "business_customer")
+        self.assertNotIn("assignment_target_type", result.changed_fields)
+
+    def test_row_matching_current_data_records_metadata_only(self):
+        row = self.siebel_row()
+        result = app.edit_assignment(self.assignment_id, app.AssignmentEdit(changes={}, siebel_row=row))
+        self.assertEqual(result.assignment.siebel_payload_hash, row["siebel_payload_hash"])
+        self.assertEqual(result.changed_fields, [])
+
+    def test_locked_field_without_siebel_row_is_still_refused(self):
+        with self.assertRaises(app.HTTPException):
+            self.edit(siebel_payload_hash="x")
+
 if __name__ == "__main__":
     unittest.main()
