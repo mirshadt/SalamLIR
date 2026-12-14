@@ -74,20 +74,30 @@ class RipeReconciliationJobTest(unittest.TestCase):
         self.assertEqual(page.run.status, "COMPLETED", page.run.message)
         by_cidr = {row.cidr: row for row in page.rows}
         self.assertEqual(by_cidr["87.101.152.0/30"].category, "MATCHED")
-        dream = by_cidr["87.101.152.4/30"]
-        self.assertEqual(dream.category, "ATTRIBUTE_DIFFERENCES")
-        self.assertEqual(dream.differences, [{"attribute": "country", "ripe": "AE", "lir": "SA"}])
+        # Same subnet and customer but a different RIPE country: attributes are not compared, so it is matched.
+        self.assertEqual(by_cidr["87.101.152.4/30"].category, "MATCHED")
         self.assertEqual(by_cidr["87.101.152.8/30"].category, "NAME_MISMATCH")
         self.assertEqual(by_cidr["87.101.152.16/30"].category, "SIZE_MISMATCH")
         self.assertEqual(by_cidr["87.101.152.16/30"].local_cidr, "87.101.152.16/29")
         self.assertEqual(by_cidr["87.101.152.64/30"].category, "RIPE_ONLY")
         self.assertEqual(by_cidr["87.101.152.32/30"].category, "LIR_ONLY")
-        self.assertEqual(page.run.summary["MATCHED"], 1)
+        self.assertEqual(page.run.summary["MATCHED"], 2)
+        self.assertNotIn("ATTRIBUTE_DIFFERENCES", page.run.summary)
 
     def test_filter_and_search(self):
         run_id = self.run_job().run.id
         self.assertEqual(app.ripe_reconciliation_rows(run_id, category="NAME_MISMATCH").total, 1)
         self.assertEqual(app.ripe_reconciliation_rows(run_id, search="dream").rows[0].cidr, "87.101.152.4/30")
+
+    def test_old_attribute_difference_rows_become_matched(self):
+        run_id = self.run_job().run.id
+        with app.connect() as connection:
+            connection.execute("UPDATE ripe_reconciliation_rows SET category = 'ATTRIBUTE_DIFFERENCES' WHERE run_id = ? AND cidr = '87.101.152.4/30'", (run_id,))
+            connection.execute("UPDATE ripe_reconciliation_runs SET summary_json = ? WHERE id = ?", ('{"MATCHED": 1, "ATTRIBUTE_DIFFERENCES": 1, "LIR_ONLY": 1}', run_id))
+        app.init_db()
+        page = app.ripe_reconciliation_rows(run_id, category="MATCHED")
+        self.assertEqual(page.total, 2)
+        self.assertEqual(page.run.summary, {"MATCHED": 2, "LIR_ONLY": 1})
 
     def test_unreadable_ripe_fails_instead_of_reporting_everything_lir_only(self):
         app.query_ripe_assignment_rows_by_maintainer = lambda config_row: ([], "mnt-by query failed: timeout")

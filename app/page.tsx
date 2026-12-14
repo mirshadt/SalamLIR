@@ -2293,20 +2293,19 @@ function ThemeSelector({ theme, onTheme }: { theme: AppTheme; onTheme: (theme: A
 const RIPE_RECON_CATEGORIES: Array<{ id: string; label: string; tone: "danger" | "warning" | "success" | "muted" | "default"; hint: string }> = [
   { id: "NAME_MISMATCH", label: "Name mismatch", tone: "danger", hint: "Same subnet, different customer (confidence below 60)" },
   { id: "NAME_REVIEW", label: "Name review", tone: "warning", hint: "Same subnet, probably the same customer (60–84)" },
-  { id: "ATTRIBUTE_DIFFERENCES", label: "Attribute differences", tone: "warning", hint: "Same customer; netname, descr, status, country, admin-c, tech-c or mnt-by differ" },
   { id: "SIZE_MISMATCH", label: "Size mismatch", tone: "warning", hint: "RIPE and LIR cover the space with different subnet sizes" },
   { id: "RIPE_ONLY", label: "RIPE only", tone: "default", hint: "inetnum in RIPE, no active LIR assignment" },
   { id: "LIR_ONLY", label: "LIR only", tone: "default", hint: "Active public LIR assignment, no RIPE inetnum" },
-  { id: "MATCHED", label: "Matched", tone: "success", hint: "Same subnet, customer and attributes" },
+  { id: "MATCHED", label: "Matched", tone: "success", hint: "Same subnet and customer (confidence 85+)" },
 ];
 const RIPE_RECON_PAGE = 200;
 
 function exportRipeReconciliation(runId: string, rows: RipeReconciliationRow[]) {
-  const headers = ["Category", "Subnet (RIPE)", "RIPE inetnum", "RIPE netname", "RIPE descr", "RIPE status", "LIR subnet", "LIR customer", "LIR assigned to", "Name confidence", "Matched names", "Attribute differences", "Note", "LIR assignment ID"];
+  const headers = ["Category", "Subnet (RIPE)", "RIPE inetnum", "RIPE netname", "RIPE descr", "RIPE status", "LIR subnet", "LIR customer", "LIR assigned to", "Name confidence", "Matched names", "Note", "LIR assignment ID"];
   const lines = rows.map((row) => [
     row.category, row.cidr, row.ripe_inetnum, row.ripe_netname, row.ripe_descr, row.ripe_status, row.local_cidr, row.local_customer, row.local_target,
     row.confidence ? String(row.confidence) : "", row.matched_names,
-    row.differences.map((item) => `${item.attribute}: RIPE "${item.ripe}" vs LIR "${item.lir}"`).join("; "), row.note, row.local_assignment_id,
+    row.note, row.local_assignment_id,
   ]);
   downloadBlob(`ripe-reconciliation-${runId}-${today()}.csv`, "text/csv;charset=utf-8", buildSimpleCsv(headers, lines));
 }
@@ -2356,7 +2355,7 @@ function RipeReconciliation({ embedded = false, onOpenAssignment }: { embedded?:
   const categoryInfo = (id: string) => RIPE_RECON_CATEGORIES.find((item) => item.id === id);
   return (
     <div className="grid gap-5">
-      {!embedded ? <PageTitle title="RIPE Reconciliation" description="RIPE inetnum assignments of maintainer ITC-NOC-MNT compared with local LIR assignments, per subnet. Customer names are matched with a fuzzy score (case, special characters, underscores and words like Co./Ltd. ignored); when the name matches, every RIPE attribute is compared with what the LIR would publish." /> : null}
+      {!embedded ? <PageTitle title="RIPE Reconciliation" description="RIPE inetnum assignments of maintainer ITC-NOC-MNT compared with local LIR assignments, per subnet. Customer names are matched with a fuzzy score (case, special characters, underscores and words like Co./Ltd. ignored). Same subnet with a matching name counts as matched." /> : null}
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -2421,7 +2420,7 @@ function RipeReconciliation({ embedded = false, onOpenAssignment }: { embedded?:
                       <TableHead>RIPE netname / descr</TableHead>
                       <TableHead>LIR customer</TableHead>
                       <TableHead>Name confidence</TableHead>
-                      <TableHead>Differences</TableHead>
+                      <TableHead>Note</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -2452,9 +2451,7 @@ function RipeReconciliation({ embedded = false, onOpenAssignment }: { embedded?:
                           ) : <span className="text-muted-foreground">-</span>}
                         </TableCell>
                         <TableCell className="min-w-[260px] text-xs">
-                          {row.differences.length ? row.differences.map((item) => (
-                            <p key={item.attribute}><span className="font-semibold">{item.attribute}</span>: RIPE “{item.ripe || "—"}” · LIR “{item.lir}”</p>
-                          )) : <span className="text-muted-foreground">{row.note}</span>}
+                          <span className="text-muted-foreground">{row.note}</span>
                         </TableCell>
                       </TableRow>
                     ))}
@@ -2678,7 +2675,7 @@ function ExecutiveDashboard({
     { title: "RIPE Discovery", detail: "Discover RIPE root pools maintained by Salam and sync them into the local LIR registry.", status: "Maintainer discovery", accent: "blue", icon: <Radar className="h-5 w-5" />, view: "registry", registryPanel: "lir-discovery" },
     { title: "RIPE Sync Worklist", detail: "Review pending RIPE create/delete work items, failures, and retry actions.", status: `${ripePending} pending or failed`, accent: ripePending ? "amber" : "green", icon: <ListTree className="h-5 w-5" />, view: "registry", registryPanel: "ripe-worklist" },
     { title: "Reporting", detail: "Run RIPE Assignment, CST/LIR registry, utilization, and subnet summary exports.", status: "CSV and XLSX exports", accent: "cyan", icon: <FileDown className="h-5 w-5" />, view: "reports" },
-    { title: "RIPE Reconciliation", detail: "Compare ITC-NOC-MNT inetnum assignments in RIPE with local LIR assignments per subnet: fuzzy customer-name match with confidence, then every RIPE attribute.", status: "Reconciliation job", accent: "blue", icon: <GitMerge className="h-5 w-5" />, view: "ripe-reconciliation" },
+    { title: "RIPE Reconciliation", detail: "Compare ITC-NOC-MNT inetnum assignments in RIPE with local LIR assignments per subnet: fuzzy customer-name match with a confidence score.", status: "Reconciliation job", accent: "blue", icon: <GitMerge className="h-5 w-5" />, view: "ripe-reconciliation" },
     { title: "CST Sync Monitor", detail: "Monitor transaction jobs, daily schedule, retries, batches, and ledger status.", status: `${cstPending} pending jobs`, accent: cstPending ? "violet" : "green", icon: <Network className="h-5 w-5" />, view: "registry", registryPanel: "cst-sync-monitor" },
     { title: "Integrity & Conflicts", detail: "Investigate overlaps, orphan resources, duplicates, and registry consistency issues.", status: `${criticalConflicts} issues`, accent: criticalConflicts ? "red" : "green", icon: <AlertTriangle className="h-5 w-5" />, view: "integrity" },
     { title: "Bulk Operations", detail: "Import assignment migration CSVs, review CST readiness, and export row-level error or warning reports.", status: "Admin import tools", accent: "blue", icon: <Upload className="h-5 w-5" />, view: "bulk", adminOnly: true },
