@@ -4647,14 +4647,19 @@ def update_existing_cst_job_result(
         )
 
 
-# UpdateLIR in bulk: when every job pushed together is an UpdateLIR and there are more than this many,
-# they are sent to CST grouped, up to CST_UPDATE_BULK_MAX records per UpdateLIRData request.
+# UpdateLIR in bulk: when a push holds more than CST_UPDATE_BULK_MIN UpdateLIRs, consecutive ones are sent
+# grouped, up to CST_UPDATE_BULK_MAX records per UpdateLIRData request; other operations in the same push keep
+# their place in the order. Chain steps (partial reassignment) are always sent on their own.
 CST_UPDATE_BULK_MIN = 50
 CST_UPDATE_BULK_MAX = 200
 
 
+def cst_row_is_groupable_update(row: sqlite3.Row) -> bool:
+    return str(row["operation"]) == "UPDATE" and not str(row["depends_on_job_id"] or "")
+
+
 def cst_update_bulk_applies(rows: list[sqlite3.Row]) -> bool:
-    return len(rows) > CST_UPDATE_BULK_MIN and all(str(row["operation"]) == "UPDATE" for row in rows)
+    return sum(1 for row in rows if cst_row_is_groupable_update(row)) > CST_UPDATE_BULK_MIN
 
 
 def cst_group_size(operation: str, send_payload_batch_size: int, update_bulk: bool) -> int:
@@ -4745,10 +4750,49 @@ def retry_cst_send_jobs_batch(connection: sqlite3.Connection, job_rows: list[sql
     return updated_jobs
 
 
-def retry_cst_jobs(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False) -> list[CstSyncJob]:
+def cst_update_row_groupable(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """Can this UpdateLIR go inside a grouped request? (Otherwise it is sent, or held back, on its own.)"""
+    job = cst_job_from_row(row)
+    if job.operation != "UPDATE" or str(job.depends_on_job_id or "") or cst_job_waiting_for_prior_delete(connection, job):
+        return False
+    resource_row = connection.execute("SELECT * FROM ip_resources WHERE resource_uuid = ?", (job.resource_uuid,)).fetchone()
+    if resource_row is None:
+        return False
+    resource = resource_from_row(resource_row)
+    if resource.cidr != job.cidr:
+        return False
+    payload = cst_payload_for_resource(resource, "UPDATE", job.transaction_id, job.batch_id)
+    return not [*cst_resource_integrity_issues(connection, resource), *cst_data_quality_issues(resource, "UPDATE", payload)]
+
+
+def retry_cst_update_jobs_grouped(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False) -> list[CstSyncJob]:
+    """UpdateLIRs of a bulk group (at most CST_UPDATE_BULK_MAX): those that can be grouped go in one request;
+    a record with a data problem, a chain step or a resized subnet is handled on its own, so it no longer
+    makes the whole group fall back to one request per record."""
+    groupable = [row for row in job_rows if cst_update_row_groupable(connection, row)]
+    others = [row for row in job_rows if row not in groupable]
+    jobs: list[CstSyncJob] = []
+    if len(groupable) >= 2:
+        grouped = retry_cst_send_jobs_batch(connection, groupable, force_api_override=force_api_override, operation="UPDATE")
+        if grouped is None:
+            others = job_rows
+        else:
+            jobs.extend(grouped)
+    else:
+        others = job_rows
+    if others:
+        jobs.extend(retry_cst_jobs(connection, others, force_api_override=force_api_override))
+    order = {str(row["id"]): index for index, row in enumerate(job_rows)}
+    return sorted(jobs, key=lambda job: order.get(job.id, 0))
+
+
+def retry_cst_jobs(connection: sqlite3.Connection, job_rows: list[sqlite3.Row], force_api_override: bool = False, update_group: bool = False) -> list[CstSyncJob]:
     operations = {str(row["operation"]) for row in job_rows}
-    batch_operation = next(iter(operations)) if len(operations) == 1 and operations <= {"SEND", "UPDATE"} else ""
-    batched_send_jobs = retry_cst_send_jobs_batch(connection, job_rows, force_api_override=force_api_override, operation=batch_operation) if batch_operation else None
+    if update_group and operations == {"UPDATE"} and len(job_rows) > 1:
+        return retry_cst_update_jobs_grouped(connection, job_rows[:CST_UPDATE_BULK_MAX], force_api_override) + (
+            retry_cst_update_jobs_grouped(connection, job_rows[CST_UPDATE_BULK_MAX:], force_api_override) if len(job_rows) > CST_UPDATE_BULK_MAX else []
+        )
+    batched_send_jobs = retry_cst_send_jobs_batch(connection, job_rows, force_api_override=force_api_override) if operations == {"SEND"} else None
     if batched_send_jobs is not None:
         return batched_send_jobs
     updated_jobs: list[CstSyncJob] = []
@@ -10297,12 +10341,14 @@ def process_cst_batch_pending_jobs(connection: sqlite3.Connection, batch_id: str
         row = rows[index]
         job = cst_job_from_row(row)
         group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+        if job.operation == "UPDATE" and not cst_row_is_groupable_update(row):
+            group_size = 1
         if job.operation in {"SEND", "UPDATE"} and group_size > 1:
             send_rows: list[sqlite3.Row] = []
             provider_id = ""
             while index < len(rows) and len(send_rows) < group_size:
                 candidate = cst_job_from_row(rows[index])
-                if candidate.operation != job.operation:
+                if candidate.operation != job.operation or (job.operation == "UPDATE" and not cst_row_is_groupable_update(rows[index])):
                     break
                 resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                 candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10314,7 +10360,7 @@ def process_cst_batch_pending_jobs(connection: sqlite3.Connection, batch_id: str
             if len(send_rows) > 1:
                 running_rows = [mark_cst_job_running(connection, send_row) for send_row in send_rows]
                 connection.commit()
-                jobs = retry_cst_jobs(connection, running_rows, force_api_override=force_api_override)
+                jobs = retry_cst_jobs(connection, running_rows, force_api_override=force_api_override, update_group=job.operation == "UPDATE")
                 processed.extend(jobs)
                 connection.commit()
                 if index < len(rows) and any(cst_job_called_external_api(item) for item in jobs):
@@ -10663,12 +10709,14 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
                 row = rows[index]
                 job = cst_job_from_row(row)
                 group_size = cst_group_size(job.operation, send_payload_batch_size, update_bulk)
+                if job.operation == "UPDATE" and not cst_row_is_groupable_update(row):
+                    group_size = 1
                 if job.operation in {"SEND", "UPDATE"} and group_size > 1:
                     send_rows: list[sqlite3.Row] = []
                     provider_id = ""
                     while index < len(rows) and len(send_rows) < group_size:
                         candidate = cst_job_from_row(rows[index])
-                        if candidate.operation != job.operation:
+                        if candidate.operation != job.operation or (job.operation == "UPDATE" and not cst_row_is_groupable_update(rows[index])):
                             break
                         resource_row = connection.execute("SELECT service_provider_id FROM ip_resources WHERE resource_uuid = ?", (candidate.resource_uuid,)).fetchone()
                         candidate_provider_id = str(resource_row["service_provider_id"] or DEFAULT_SERVICE_PROVIDER_ID) if resource_row else str(candidate.service_provider_id or DEFAULT_SERVICE_PROVIDER_ID)
@@ -10680,7 +10728,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
                     if len(send_rows) > 1:
                         running_rows = [mark_cst_job_running(connection, send_row) for send_row in send_rows]
                         connection.commit()
-                        jobs = retry_cst_jobs(connection, running_rows, force_api_override=force_api_override)
+                        jobs = retry_cst_jobs(connection, running_rows, force_api_override=force_api_override, update_group=job.operation == "UPDATE")
                         processed_jobs.extend(jobs)
                         connection.commit()
                         if index < len(rows) and any(cst_job_called_external_api(item) for item in jobs):
@@ -10712,7 +10760,7 @@ def push_pending_cst_jobs_with_options(limit: int = 0, force_api_override: bool 
         failed_jobs=failed_jobs,
         pending_jobs=pending_jobs,
         not_required_jobs=not_required_jobs,
-        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (all UpdateLIR, more than " + str(CST_UPDATE_BULK_MIN) + ")" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
+        message=f"{mode} {len(processed_jobs)} pending CST job(s) sequentially for scope {resource_scope}. Job limit: {batch_size_limit}. SendLIR records per API call: {send_payload_batch_size}. UpdateLIR records per API call: {CST_UPDATE_BULK_MAX if update_bulk else 1}{" (more than " + str(CST_UPDATE_BULK_MIN) + " UpdateLIRs in this push)" if update_bulk else ""}. Hourly limit: {hourly_request_limit}.",
         effective_limit=effective_limit,
         batch_size_limit=batch_size_limit,
         send_payload_batch_size=send_payload_batch_size,

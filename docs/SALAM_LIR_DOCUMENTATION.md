@@ -453,7 +453,7 @@ Common CST operations:
 
 #### 11.3.0 UpdateLIR in Bulk
 
-When a push (Push Pending Jobs, or pushing one migration batch) contains **only UpdateLIR jobs and more than 50 of them**, they are sent to CST grouped: up to **200 records per UpdateLIRData request** (one `data` array, results per Transaction ID, like SendLIR batching). With 50 or fewer, or when the push mixes operations, each UpdateLIR is its own request. UpdateLIR steps of a partial reassignment chain always keep their own order and are sent one by one. The push result message shows the UpdateLIR records per API call used.
+When a push (Push Pending Jobs, or pushing one migration batch) contains **more than 50 UpdateLIR jobs**, consecutive UpdateLIRs are sent to CST grouped: up to **200 records per UpdateLIRData request** (one `data` array, results per Transaction ID, like SendLIR batching). Other operations in the same push (SendLIR, DeleteLIR) keep their place in the order. UpdateLIR steps of a partial reassignment chain are always sent on their own, and a record that fails a CST data check (or whose subnet was resized) is taken out of the group and handled on its own, so the rest of the group is still sent together. With 50 or fewer UpdateLIRs each is its own request. Max jobs per push still limits one run (e.g. 1000 jobs = 5 UpdateLIR requests of 200), and Max CST calls per hour spaces the requests. The push result message shows the UpdateLIR records per API call used.
 
 #### 11.3.1 Fields Sent per Assignment Status
 
