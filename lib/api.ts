@@ -1205,7 +1205,6 @@ export type RipeReconciliationRow = {
   local_target: string;
   confidence: number;
   matched_names: string;
-  differences: Array<{ attribute: string; ripe: string; lir: string }>;
   note: string;
 };
 

@@ -15,12 +15,12 @@ import bisect
 import re
 from difflib import SequenceMatcher
 from ipaddress import IPv4Address, IPv4Network, summarize_address_range
-from typing import Any, Callable
+from typing import Any
 
 NAME_MATCH_SCORE = 85  # at or above: same customer
 NAME_REVIEW_SCORE = 60  # between review and match: probably the same, check it
 
-CATEGORY_ORDER = ["NAME_MISMATCH", "NAME_REVIEW", "ATTRIBUTE_DIFFERENCES", "SIZE_MISMATCH", "RIPE_ONLY", "LIR_ONLY", "MATCHED"]
+CATEGORY_ORDER = ["NAME_MISMATCH", "NAME_REVIEW", "SIZE_MISMATCH", "RIPE_ONLY", "LIR_ONLY", "MATCHED"]
 
 # Words that say nothing about which customer it is.
 NAME_STOPWORDS = {
@@ -112,11 +112,10 @@ def ripe_values(row: dict[str, Any], key: str) -> list[str]:
 def reconcile(
     ripe_rows: list[dict[str, Any]],
     local_assignments: list[dict[str, Any]],
-    expected_object: Callable[[dict[str, Any]], dict[str, str]],
 ) -> list[dict[str, Any]]:
     """One result row per subnet. local_assignments: dicts with cidr, start, end (ints), id, customer_name,
-    organization_name, assignment_target_type, status. expected_object(local) gives the RIPE attributes the LIR
-    would publish for it (netname, descr, status, country, admin-c, tech-c, mnt-by)."""
+    organization_name, assignment_target_type, status. Same range and a matching name is MATCHED; other RIPE
+    attributes (netname, descr, country, contacts) are not compared."""
     local_sorted = sorted(local_assignments, key=lambda item: (item["start"], item["end"]))
     starts = [item["start"] for item in local_sorted]
     widest = max((item["end"] - item["start"] for item in local_sorted), default=0)
@@ -155,7 +154,6 @@ def reconcile(
             "local_target": "",
             "confidence": 0,
             "matched_names": "",
-            "differences": [],
         }
         local = by_range.get((start, end))
         if local is None:
@@ -182,19 +180,7 @@ def reconcile(
         if score < NAME_MATCH_SCORE:
             results.append({**row, "category": "NAME_REVIEW", "note": "Name probably the same customer; check it"})
             continue
-        expected = expected_object(local)
-        differences = []
-        for attribute, wanted in expected.items():
-            actual = ripe_values(ripe, attribute)
-            if not wanted:
-                continue
-            if wanted not in actual:
-                differences.append({"attribute": attribute, "ripe": " / ".join(actual), "lir": wanted})
-        row["differences"] = differences
-        if differences:
-            results.append({**row, "category": "ATTRIBUTE_DIFFERENCES", "note": "Same customer; " + ", ".join(item["attribute"] for item in differences) + " differ"})
-        else:
-            results.append({**row, "category": "MATCHED", "note": "Same subnet, customer and attributes"})
+        results.append({**row, "category": "MATCHED", "note": "Same subnet and customer"})
 
     for local in local_sorted:
         if local["id"] in matched_local:
@@ -203,7 +189,7 @@ def reconcile(
             "category": "LIR_ONLY", "cidr": local["cidr"], "ripe_inetnum": "", "ripe_netname": "", "ripe_descr": "", "ripe_status": "",
             "ripe_last_modified": "", "local_cidr": local["cidr"], "local_assignment_id": local["id"],
             "local_customer": local.get("customer_name") or local.get("organization_name") or "", "local_target": local.get("assignment_target_type", ""),
-            "confidence": 0, "matched_names": "", "differences": [], "note": "Active LIR assignment with no RIPE inetnum",
+            "confidence": 0, "matched_names": "", "note": "Active LIR assignment with no RIPE inetnum",
         })
     order = {name: index for index, name in enumerate(CATEGORY_ORDER)}
     results.sort(key=lambda item: (order.get(item["category"], 99), int(IPv4Network(item["cidr"].split(",")[0].strip(), strict=False).network_address)))

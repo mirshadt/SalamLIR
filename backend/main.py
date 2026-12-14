@@ -1,6 +1,5 @@
 from datetime import date as calendar_date, datetime, time as datetime_time, timedelta, timezone
 from collections import Counter, defaultdict
-from typing import Callable
 import base64
 import bisect
 import csv
@@ -5780,6 +5779,14 @@ def init_db() -> None:
             "UPDATE ripe_reconciliation_runs SET status = 'FAILED', completed_at = ?, message = 'Interrupted: the API restarted while the job was running' WHERE status = 'RUNNING'",
             (now_iso(),),
         )
+        # Attribute differences are no longer a category: those subnets count as matched.
+        if connection.execute("SELECT 1 FROM ripe_reconciliation_rows WHERE category = 'ATTRIBUTE_DIFFERENCES' LIMIT 1").fetchone():
+            connection.execute("UPDATE ripe_reconciliation_rows SET category = 'MATCHED' WHERE category = 'ATTRIBUTE_DIFFERENCES'")
+            for run in connection.execute("SELECT id, summary_json FROM ripe_reconciliation_runs").fetchall():
+                summary = audit_json(str(run["summary_json"] or "{}"))
+                if isinstance(summary, dict) and "ATTRIBUTE_DIFFERENCES" in summary:
+                    summary["MATCHED"] = int(summary.get("MATCHED") or 0) + int(summary.pop("ATTRIBUTE_DIFFERENCES") or 0)
+                    connection.execute("UPDATE ripe_reconciliation_runs SET summary_json = ? WHERE id = ?", (json.dumps(summary), run["id"]))
         discrepancy_columns = {row["name"] for row in connection.execute("PRAGMA table_info(ripe_allocation_discrepancies)").fetchall()}
         for column in ("counted_at", "claimed_at"):
             if column not in discrepancy_columns:
@@ -8507,7 +8514,6 @@ class RipeReconciliationRow(BaseModel):
     local_target: str = ""
     confidence: int = 0
     matched_names: str = ""
-    differences: list[dict[str, str]] = []
     note: str = ""
 
 
@@ -8517,22 +8523,11 @@ class RipeReconciliationPage(BaseModel):
     rows: list[RipeReconciliationRow]
 
 
-RIPE_RECONCILIATION_ATTRIBUTES = ("netname", "descr", "status", "country", "admin-c", "tech-c", "mnt-by")
-
-
 def ripe_reconciliation_run_from_row(row: sqlite3.Row) -> RipeReconciliationRun:
     data = dict(row)
     summary = audit_json(str(data.pop("summary_json", "") or "{}"))
     data.pop("started_by", None)
     return RipeReconciliationRun(**data, summary=summary if isinstance(summary, dict) else {})
-
-
-def ripe_expected_attributes(maintainer: str) -> Callable[[dict], dict[str, str]]:
-    def expected(local: dict) -> dict[str, str]:
-        ripe_object = ripe_service.assignment_object(local["snapshot"], maintainer)
-        attributes = ripe_object["objects"]["object"][0]["attributes"]["attribute"]
-        return {item["name"]: str(item["value"]) for item in attributes if item["name"] in RIPE_RECONCILIATION_ATTRIBUTES}
-    return expected
 
 
 def run_ripe_reconciliation(run_id: str) -> None:
@@ -8556,10 +8551,9 @@ def run_ripe_reconciliation(run_id: str) -> None:
             local.append({
                 "id": assignment.id, "cidr": str(network), "start": int(network.network_address), "end": int(network.broadcast_address),
                 "customer_name": assignment.customer_name, "organization_name": assignment.organization_name,
-                "assignment_target_type": assignment.assignment_target_type, "status": assignment.status, "snapshot": assignment.model_dump(),
+                "assignment_target_type": assignment.assignment_target_type, "status": assignment.status,
             })
-        maintainer = ripe_config_from_row(config_row).default_maintainer or "ITC-NOC-MNT"
-        results = ripe_reconciliation.reconcile(ripe_rows, local, ripe_expected_attributes(maintainer))
+        results = ripe_reconciliation.reconcile(ripe_rows, local)
         summary = dict(Counter(item["category"] for item in results))
         with connect() as connection:
             connection.executemany(

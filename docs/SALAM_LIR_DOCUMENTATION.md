@@ -241,8 +241,7 @@ Results per subnet:
 
 | Result | Meaning |
 | --- | --- |
-| Matched | Same range, customer name matches (confidence 85+), all attributes equal |
-| Attribute differences | Same range and customer; netname, descr, status, country, admin-c, tech-c or mnt-by differ from what the LIR would publish (each shown RIPE vs LIR) |
+| Matched | Same range, customer name matches (confidence 85+). Other RIPE attributes (netname, descr, country, contacts) are not compared |
 | Name review | Same range, name confidence 60–84: probably the same customer, check it |
 | Name mismatch | Same range, name confidence below 60 |
 | Size mismatch | RIPE and LIR cover the space with different subnet sizes (the overlapping LIR subnets are listed) |
