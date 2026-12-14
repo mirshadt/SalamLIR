@@ -5709,6 +5709,7 @@ def init_db() -> None:
                 connection.execute(f"ALTER TABLE ripe_allocation_discrepancies ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         recover_interrupted_ripe_applies(connection, RIPE_APPLY_STALE_AT_STARTUP_SECONDS)
         recover_interrupted_bulk_batches(connection)
+        repair_stale_cst_success(connection)
         bulk_columns = {row["name"] for row in connection.execute("PRAGMA table_info(bulk_batches)").fetchall()}
         for column in ("csv_text", "options_json", "parent_batch_id"):
             if column not in bulk_columns:
@@ -9373,6 +9374,7 @@ def cst_migration_resource_rows(connection: sqlite3.Connection, payload: CstManu
     sync_allocated_pool_resources(connection)
     materialize_bulk_unassigned_fragments(connection)
     repair_public_unassigned_cst_status(connection)
+    repair_stale_cst_success(connection)
     resource_scope = normalize_cst_resource_scope(payload.resource_scope)
     filters = [
         "r.ip_type = 'PUBLIC'",
@@ -9639,6 +9641,21 @@ def cst_update_candidates(connection: sqlite3.Connection) -> list[ResourceRecord
         """
     ).fetchall()
     return [resource for resource in (resource_from_row(row) for row in rows) if cst_resource_pending_update(connection, resource, active) is not None]
+
+
+def repair_stale_cst_success(connection: sqlite3.Connection) -> int:
+    """A record shown CST SUCCESS while CST holds older content (e.g. an Internal record reassigned to a new
+    customer on the same CIDR by an older version, which copied SUCCESS over) goes back to PENDING, so the
+    screens show that an UpdateLIR is due."""
+    stale = [resource for resource in cst_update_candidates(connection) if str(resource.cst_sync_status or "").upper() in {"SUCCESS", "SYNCHRONIZED"}]
+    timestamp = now_iso()
+    for resource in stale:
+        connection.execute("UPDATE ip_resources SET cst_sync_status = 'PENDING', updated_at = ? WHERE resource_uuid = ?", (timestamp, resource.resource_uuid))
+        if resource.source_entity_type == "assignment":
+            connection.execute("UPDATE assignments SET cst_sync_status = 'PENDING' WHERE id = ?", (resource.source_entity_id,))
+    if stale:
+        record_audit(connection, "CST Stale Success Corrected", "cst_sync", "stale-success", "", json.dumps([resource.cidr for resource in stale][:200]))
+    return len(stale)
 
 
 def cst_unsent_local_resources(connection: sqlite3.Connection, active: list[tuple[int, int, sqlite3.Row]] | None = None) -> list[ResourceRecord]:
