@@ -123,6 +123,10 @@ flowchart LR
 
 ## 8. Main User Workflows
 
+### 8.0 Dashboard: Changes over Time
+
+Under the dashboard metric cards (unchanged), **Changes over time** shows what changed in a period: **Today**, **Yesterday**, **Last 7 days**, **Last 30 days** or a **Custom** date range, in the browser's local time. Tiles: new assignments (and their IPs), released (and IPs), partial reassignments, assignments edited (edits, status changes, BSS refreshes), CST jobs succeeded and CST jobs failed. Each tile compares with the period of the same length just before (e.g. today vs yesterday, last 7 days vs the 7 days before), and the net IP change is shown. Periods longer than a day list each day with a small activity bar. Counts come from the audit log and CST Sync Monitor jobs (API: `GET /dashboard/changes?date_from=&date_to=&tz_offset_minutes=`).
+
 ### 8.1 Resource Registry
 
 Resource Registry contains panels for:
@@ -149,6 +153,8 @@ Assignment Management supports:
 Selecting by **start and end IP** accepts any range inside available subnets. A range that is not one CIDR block is split into the fewest CIDR blocks that cover it exactly, and one assignment is created per block with the same details: for example 80.240.64.0 - 80.240.68.255 (1,280 IPs) becomes 80.240.64.0/22 and 80.240.68.0/24. The Assignment Summary lists the blocks, total and usable IPs. Blocks are created in order; if one fails, the ones already created are listed and the rest are not created. At most 64 blocks per range.
 
 Individual customer details ask for **accessTechnology** and **regionId** (a CST region list), the two attributes CST receives for an Individual record; Create Assignment stays disabled until both are chosen. Switching the target from Business to Individual or Internal clears the pending-BSS placeholders (customer, region, service description and so on) instead of carrying them over.
+
+**A whole pool assigned** (assignment CIDR equal to the pool CIDR): the subnet has one inventory record, the assignment's; the pool stays in the pool list. If CST already holds the pool's record (as Unassigned), Create Migration Job offers the assignment as an UpdateLIR of that record (same Transaction ID). Records the pool had taken back from such an assignment are restored at API start and when Create Migration Job opens.
 
 ### 8.2.1 Loading New IP Assignments in Bulk
 

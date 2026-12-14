@@ -1,4 +1,4 @@
-from datetime import datetime, time as datetime_time, timedelta, timezone
+from datetime import date as calendar_date, datetime, time as datetime_time, timedelta, timezone
 from collections import defaultdict
 import base64
 import bisect
@@ -1941,8 +1941,24 @@ def find_resource_by_cidr(connection: sqlite3.Connection, cidr: str) -> Resource
     return resource_from_row(row) if row else None
 
 
+def active_assignment_resource_for_cidr(connection: sqlite3.Connection, cidr: str) -> ResourceRecord | None:
+    """The resource of an active assignment that covers exactly this CIDR (e.g. a whole pool assigned)."""
+    row = connection.execute(
+        """SELECT r.* FROM ip_resources r JOIN assignments a ON r.source_entity_type = 'assignment' AND r.source_entity_id = a.id
+           WHERE r.cidr = ? AND r.status != 'RETIRED' AND LOWER(COALESCE(a.status, '')) NOT IN ('retiring', 'retired') LIMIT 1""",
+        (cidr,),
+    ).fetchone()
+    return resource_from_row(row) if row else None
+
+
 def sync_pool_resource(connection: sqlite3.Connection, pool: Pool) -> ResourceRecord:
     existing = find_resource_by_source(connection, "pool", pool.id) or find_resource_by_cidr(connection, pool.cidr)
+    if existing is not None and existing.source_entity_type == "assignment":
+        # The whole pool is assigned: one record per CIDR, and it is the assignment's (CST receives the
+        # assignment, e.g. as an UpdateLIR of the record it holds). The pool stays in the pool list.
+        held = active_assignment_resource_for_cidr(connection, str(normalize_network(pool.cidr)))
+        if held is not None:
+            return held
     resource = resource_record_for_pool(pool, existing)
     upsert_resource_record(connection, resource)
     return resource
@@ -1972,7 +1988,27 @@ def sync_normalized_inventory(connection: sqlite3.Connection) -> None:
         sync_assignment_resource(connection, assignment_from_row(row))
 
 
+def repair_assignments_without_resource(connection: sqlite3.Connection) -> int:
+    """Active assignments whose record was taken back by their pool (same CIDR) get it again."""
+    repaired = 0
+    rows = connection.execute(
+        """SELECT a.* FROM assignments a
+           WHERE LOWER(COALESCE(a.status, '')) NOT IN ('retiring', 'retired')
+             AND NOT EXISTS (SELECT 1 FROM ip_resources r WHERE r.source_entity_type = 'assignment' AND r.source_entity_id = a.id)
+             AND EXISTS (SELECT 1 FROM ip_resources p WHERE p.source_entity_type = 'pool' AND p.cidr = a.cidr)"""
+    ).fetchall()
+    for row in rows:
+        assignment = assignment_from_row(row)
+        if not assignment_active_for_conflict(assignment):
+            continue
+        sync_assignment_resource(connection, assignment)
+        record_audit(connection, "Assignment Record Restored", "assignment", assignment.id, "", f"{assignment.cidr}: the pool of the same CIDR had taken its record")
+        repaired += 1
+    return repaired
+
+
 def sync_allocated_pool_resources(connection: sqlite3.Connection) -> int:
+    repair_assignments_without_resource(connection)
     updated = 0
     for row in connection.execute("SELECT * FROM pools").fetchall():
         pool = pool_from_row(row)
@@ -7688,6 +7724,107 @@ def login(payload: LoginRequest) -> LoginResponse:
     if row is None or row["status"] != "Active" or not verify_password(payload.password, row["password_salt"], row["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     return LoginResponse(token=f"demo-{uuid4().hex}", username=row["username"], role=row["role"])
+
+
+class ChangeTotals(BaseModel):
+    assigned: int = 0
+    assigned_ips: int = 0
+    released: int = 0
+    released_ips: int = 0
+    partial_reassignments: int = 0
+    edited: int = 0
+    cst_succeeded: int = 0
+    cst_failed: int = 0
+
+
+class ChangeDay(BaseModel):
+    date: str
+    assigned: int = 0
+    assigned_ips: int = 0
+    released: int = 0
+    released_ips: int = 0
+    edited: int = 0
+
+
+class DashboardChanges(BaseModel):
+    period_from: str
+    period_to: str
+    previous_from: str
+    previous_to: str
+    current: ChangeTotals
+    previous: ChangeTotals
+    days: list[ChangeDay] = []
+
+
+DASHBOARD_CHANGE_ACTIONS = {
+    "Subnet Allocation": "assigned",
+    "Subnet Release": "released",
+    "Retired Resource Deletion": "released",
+    "Reservation Auto Release": "released",
+    "RIPE Assignment Removal": "released",
+    "Partial LIR Reassignment Completed": "partial_reassignments",
+    "Assignment Edited": "edited",
+    "Assignment Changes": "edited",
+    "BSS Delta Sync": "edited",
+}
+
+
+def dashboard_change_totals(connection: sqlite3.Connection, start: datetime, end: datetime, offset: timedelta, days: dict[str, ChangeDay] | None = None) -> ChangeTotals:
+    totals = ChangeTotals()
+    marks = ",".join("?" for _ in DASHBOARD_CHANGE_ACTIONS)
+    rows = connection.execute(
+        f"SELECT action, timestamp, old_value, new_value FROM audit_events WHERE action IN ({marks}) AND timestamp >= ? AND timestamp < ?",
+        (*DASHBOARD_CHANGE_ACTIONS, start.isoformat(), end.isoformat()),
+    ).fetchall()
+    for row in rows:
+        kind = DASHBOARD_CHANGE_ACTIONS[str(row["action"])]
+        snapshot = audit_json(str(row["new_value"] if kind == "assigned" else row["old_value"]) or "")
+        size = int(snapshot.get("size") or 0) if isinstance(snapshot, dict) and str(snapshot.get("size") or "").isdigit() else 0
+        setattr(totals, kind, getattr(totals, kind) + 1)
+        if kind in {"assigned", "released"}:
+            setattr(totals, f"{kind}_ips", getattr(totals, f"{kind}_ips") + size)
+        if days is not None:
+            stamp = parse_iso_datetime(str(row["timestamp"]))
+            day = days.get(((stamp or start) + offset).date().isoformat())
+            if day is not None and kind in {"assigned", "released", "edited"}:
+                setattr(day, kind, getattr(day, kind) + 1)
+                if kind in {"assigned", "released"}:
+                    setattr(day, f"{kind}_ips", getattr(day, f"{kind}_ips") + size)
+    for status, field in (("SUCCESS", "cst_succeeded"), ("FAILED", "cst_failed")):
+        count = connection.execute(
+            "SELECT COUNT(*) FROM cst_sync_jobs WHERE status = ? AND operation IN ('SEND', 'UPDATE', 'DELETE') AND updated_at >= ? AND updated_at < ?",
+            (status, start.isoformat(), end.isoformat()),
+        ).fetchone()[0]
+        setattr(totals, field, int(count or 0))
+    return totals
+
+
+@app.get("/dashboard/changes", response_model=DashboardChanges)
+def dashboard_changes(date_from: str, date_to: str, tz_offset_minutes: int = 180) -> DashboardChanges:
+    """Changes in a period of local days (date_from..date_to inclusive) and in the period of equal length
+    just before it: assignments, releases, partial reassignments, edits, and CST jobs completed."""
+    try:
+        first, last = calendar_date.fromisoformat(date_from), calendar_date.fromisoformat(date_to)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="date_from and date_to must be YYYY-MM-DD") from exc
+    if last < first:
+        raise HTTPException(status_code=400, detail="date_to must not be before date_from")
+    if (last - first).days > 366:
+        raise HTTPException(status_code=400, detail="The period can be at most one year")
+    offset = timedelta(minutes=max(-14 * 60, min(14 * 60, tz_offset_minutes)))
+    start = datetime.combine(first, datetime.min.time(), tzinfo=timezone.utc) - offset
+    end = datetime.combine(last + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc) - offset
+    length = end - start
+    days = {(first + timedelta(days=n)).isoformat(): ChangeDay(date=(first + timedelta(days=n)).isoformat()) for n in range((last - first).days + 1)}
+    with connect() as connection:
+        current = dashboard_change_totals(connection, start, end, offset, days)
+        previous = dashboard_change_totals(connection, start - length, start, offset)
+    previous_last = first - timedelta(days=1)
+    return DashboardChanges(
+        period_from=first.isoformat(), period_to=last.isoformat(),
+        previous_from=(previous_last - (last - first)).isoformat(), previous_to=previous_last.isoformat(),
+        current=current, previous=previous, days=list(days.values()),
+    )
 
 
 @app.get("/dashboard/summary", response_model=DashboardSummary)

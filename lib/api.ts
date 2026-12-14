@@ -1152,6 +1152,34 @@ export async function getResourceHistory(cidr: string, entityId: string) {
   return data;
 }
 
+export type ChangeTotals = {
+  assigned: number;
+  assigned_ips: number;
+  released: number;
+  released_ips: number;
+  partial_reassignments: number;
+  edited: number;
+  cst_succeeded: number;
+  cst_failed: number;
+};
+
+export type DashboardChanges = {
+  period_from: string;
+  period_to: string;
+  previous_from: string;
+  previous_to: string;
+  current: ChangeTotals;
+  previous: ChangeTotals;
+  days: Array<{ date: string; assigned: number; assigned_ips: number; released: number; released_ips: number; edited: number }>;
+};
+
+// Changes in a period of local days compared with the period of equal length before it.
+export async function getDashboardChanges(dateFrom: string, dateTo: string) {
+  const tzOffsetMinutes = -new Date().getTimezoneOffset();
+  const { data } = await api.get<DashboardChanges>("/dashboard/changes", { params: { date_from: dateFrom, date_to: dateTo, tz_offset_minutes: tzOffsetMinutes } });
+  return data;
+}
+
 export async function getAuditEvents() {
   const { data } = await api.get<AuditEvent[]>("/audit");
   return data;
