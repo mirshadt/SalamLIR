@@ -451,6 +451,10 @@ Common CST operations:
 | `DELETE` | Remove or retire from CST flow |
 | `GET` | Reconciliation/read workflow |
 
+#### 11.3.0 UpdateLIR in Bulk
+
+When a push (Push Pending Jobs, or pushing one migration batch) contains **only UpdateLIR jobs and more than 50 of them**, they are sent to CST grouped: up to **200 records per UpdateLIRData request** (one `data` array, results per Transaction ID, like SendLIR batching). With 50 or fewer, or when the push mixes operations, each UpdateLIR is its own request. UpdateLIR steps of a partial reassignment chain always keep their own order and are sent one by one. The push result message shows the UpdateLIR records per API call used.
+
 #### 11.3.1 Fields Sent per Assignment Status
 
 SendLIR and UpdateLIR carry only the attributes of the record's CST assignment status. The status alone decides; a released block that was a business assignment sends no customer data.
